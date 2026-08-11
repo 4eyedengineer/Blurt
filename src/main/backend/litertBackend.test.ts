@@ -284,10 +284,10 @@ describe('LitertBackend - rolling-window partial ticks', () => {
     // handed that tick's window would say.
     const rawPerTick = [
       'hello world', // tick1: window [0,40)
-      'world how are', // tick2: window [20,80)
-      'world how are you doing', // tick3: window [20,120)
-      'doing today please', // tick4: window [100,160)
-      'doing today please continue now' // tick5: window [100,200)
+      'hello world how are', // tick2: window [0,80)
+      'are you doing', // tick3: window [60,120)
+      'are you doing today please', // tick4: window [60,160)
+      'please continue now' // tick5: window [140,200)
     ]
     let call = 0
     fetchMock.mockImplementation(async () => makeTranscriptResponse(rawPerTick[call++]))
@@ -344,10 +344,10 @@ describe('LitertBackend - rolling-window partial ticks', () => {
     // nothing; ticks 4 and 5 then have to carry on as if it had never fired.
     const rawPerTick = [
       'hello world', // tick1: window [0,40)
-      'world how are', // tick2: window [20,80)
-      '', // tick3: window [20,120) - undecodable
+      'hello world how are', // tick2: window [0,80)
+      '', // tick3: window [60,120) - undecodable
       'are you doing today please', // tick4: window [60,160)
-      'doing today please continue now' // tick5: window [100,200)
+      'please continue now' // tick5: window [140,200)
     ]
     let call = 0
     fetchMock.mockImplementation(async () => makeTranscriptResponse(rawPerTick[call++]))
@@ -384,6 +384,66 @@ describe('LitertBackend - rolling-window partial ticks', () => {
     // forward again on the next tick. Five ticks, four updates.
     expect(partials).toHaveLength(4)
     expect(partials.every((p, i) => i === 0 || p.length >= partials[i - 1].length)).toBe(true)
+  })
+
+  /**
+   * The opening seconds of a dictation used to be decided by the tick that
+   * knew least about them, and then kept.
+   *
+   * Committing means "never decoded again", and the only thing that can force
+   * it is audio scrolling out of the window. The old rule did not check that:
+   * with the window still covering the whole session, `plainWindowStartMs` is
+   * 0 and `0 + overlap > committedAudioMs` is true on the very first tick, so
+   * whatever the recogniser made of the first few hundred milliseconds was
+   * frozen and carried through the rest of the dictation. Replaying two real
+   * captures through it produced a leading "Process." and a leading "Yeah."
+   * that were never said, each from tick one, each permanent.
+   *
+   * A later tick hearing the same audio with seconds of context around it must
+   * be allowed to overrule an earlier one.
+   */
+  it('lets a later tick overrule the first tick, while the window still covers the session', async () => {
+    // Tick 1 hears 40ms on its own and guesses wrong. Every later window
+    // still starts at 0, so it re-decodes that same audio with more context
+    // and gets it right - which must be what the renderer ends up showing.
+    const rawPerTick = [
+      'process', // tick1: window [0,40) - a word that was never said
+      'hello world how are', // tick2: window [0,80)
+      'hello world how are you doing' // tick3: window [0,120)
+    ]
+    let call = 0
+    fetchMock.mockImplementation(async () => makeTranscriptResponse(rawPerTick[call++]))
+
+    const sampleRate = 1000
+    const backend = new LitertBackend({
+      getBaseUrl: () => 'http://test-sidecar',
+      modelId: 'e2b',
+      partialIntervalMs: 40,
+      // Comfortably longer than the whole session, as the shipped 60s is for
+      // 95% of real dictations.
+      partialWindowMs: 10_000,
+      partialWindowOverlapMs: 20,
+      minPartialIdleGapMs: 0,
+      streamThrottleMs: 1,
+      requestTimeoutMs: 5000
+    })
+
+    const partials: string[] = []
+    const sessionId = await backend.startSession({ sampleRate })
+    backend.onPartialTranscript((_sid, text) => partials.push(text))
+
+    for (let i = 0; i < 3; i++) {
+      backend.pushAudio(sessionId, tone(40))
+      await new Promise((r) => setTimeout(r, 20))
+    }
+
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    // Previously 'process hello world how are you doing' - tick 1's guess
+    // committed, and then stitched in front of every later window forever.
+    expect(partials[partials.length - 1]).toBe('hello world how are you doing')
+    // Every tick saw the session from the start, so nothing was ever stitched.
+    const windowMs = fetchMock.mock.calls.map((call) => audioMsFromFetchCall(call, sampleRate))
+    expect(windowMs).toEqual([40, 80, 120])
   })
 
   /**
@@ -431,7 +491,11 @@ describe('LitertBackend - rolling-window partial ticks', () => {
     const windowMs = fetchMock.mock.calls.map((call) => audioMsFromFetchCall(call, sampleRate))
     // Previously [70, 140, 210, 280, 150, 220, 290, 300, 150, 220] - the 300
     // is the clipped tick, and it is the one whose overlap had collapsed.
-    expect(windowMs).toEqual([70, 140, 150, 220, 290, 150, 220, 290, 150, 220])
+    //
+    // The first four ticks now grow freely (70, 140, 210, 280) because no
+    // audio has scrolled out of the window yet, so there is nothing to commit
+    // and nothing to clip against - see `anyAudioScrolledOut`.
+    expect(windowMs).toEqual([70, 140, 210, 280, 150, 220, 290, 150, 220, 290])
     for (const ms of windowMs) {
       expect(ms).toBeLessThan(partialWindowMs)
     }

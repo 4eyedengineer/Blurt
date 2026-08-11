@@ -17,9 +17,12 @@
  *       `DEFAULT_PARTIAL_WINDOW_MS` (+ tolerance) regardless of session
  *       length - the direct regression check for "per-tick cost grows with
  *       session length".
- *   (b) partial-tick durations stay roughly flat across the session (later
- *       ticks aren't dramatically slower than earlier ones) - a
- *       CPU-load-dependent soft check, not a hard latency bound.
+ *   (b) partial-tick durations stop growing once the window is full - a
+ *       CPU-load-dependent soft check, not a hard latency bound. Only
+ *       meaningful for a session longer than `DEFAULT_PARTIAL_WINDOW_MS`;
+ *       below that every tick still sees the whole session by design, so
+ *       cost is *supposed* to grow and the check reports itself as N/A. Feed
+ *       it audio comfortably longer than the window to exercise this.
  *   (c) partials stream continuously (more than a couple of events) and the
  *       final transcript is non-trivial.
  *
@@ -169,15 +172,33 @@ async function runCheck(bundlePath) {
     `window=${DEFAULT_PARTIAL_WINDOW_MS}ms, tolerance=${windowTolerance}ms, oversized=${oversized.length}/${partialTicks.length}`
   )
 
-  const durations = partialTicks.map((r) => r.durationMs)
-  const firstAvg = average(durations.slice(0, Math.max(1, Math.ceil(durations.length / 4))))
-  const lastAvg = average(durations.slice(-Math.max(1, Math.ceil(durations.length / 4))))
-  const ratio = lastAvg / firstAvg
-  report(
-    '(b) partial-tick duration stays roughly flat across the session (not growing with T)',
-    ratio < 2.5,
-    `first-quartile avg=${firstAvg.toFixed(0)}ms, last-quartile avg=${lastAvg.toFixed(0)}ms, ratio=${ratio.toFixed(2)}x`
+  // Cost is only expected to level off once audio has started scrolling out
+  // of the window. Before that every tick deliberately re-transcribes the
+  // whole session (see DEFAULT_PARTIAL_WINDOW_MS), so growth there is the
+  // design working, not the regression this check is for. Ticks are compared
+  // only from the point the window first fills.
+  const fullWindowTicks = partialTicks.filter(
+    (r) => r.audioMs !== null && r.audioMs >= DEFAULT_PARTIAL_WINDOW_MS * 0.9
   )
+  if (fullWindowTicks.length < 4) {
+    report(
+      '(b) partial-tick duration stops growing once the window is full',
+      true,
+      `N/A - only ${fullWindowTicks.length} tick(s) reached a full ${DEFAULT_PARTIAL_WINDOW_MS}ms window. ` +
+        `Use audio longer than ${(DEFAULT_PARTIAL_WINDOW_MS / 1000).toFixed(0)}s to exercise this.`
+    )
+  } else {
+    const durations = fullWindowTicks.map((r) => r.durationMs)
+    const firstAvg = average(durations.slice(0, Math.max(1, Math.ceil(durations.length / 4))))
+    const lastAvg = average(durations.slice(-Math.max(1, Math.ceil(durations.length / 4))))
+    const ratio = lastAvg / firstAvg
+    report(
+      '(b) partial-tick duration stops growing once the window is full',
+      ratio < 2.5,
+      `over ${fullWindowTicks.length} full-window ticks: first-quartile avg=${firstAvg.toFixed(0)}ms, ` +
+        `last-quartile avg=${lastAvg.toFixed(0)}ms, ratio=${ratio.toFixed(2)}x`
+    )
+  }
 
   report(
     '(c) partials streamed continuously and the final transcript is non-trivial',

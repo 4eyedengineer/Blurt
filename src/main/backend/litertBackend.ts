@@ -51,36 +51,62 @@ import { log } from '../log'
  *     window   1s     2s     3s     4s
  *     cost   335ms  405ms  557ms  731ms
  *
- * Note how little the cost falls with a shorter window: the encoder always
- * processes the recogniser's full 30s mel grid whatever fraction of it
- * holds real audio, so ~260ms of every tick is fixed and only the decode
- * loop scales with how much was actually said.
+ * Note how little the cost falls with a shorter window: most of a tick is
+ * fixed overhead and only the rest scales with how much was actually said.
+ * That is why `DEFAULT_PARTIAL_WINDOW_MS` no longer tries to keep the window
+ * small, and it changes what this number means. A tick now costs about
+ * 440ms early in a dictation and about 1.3s a minute in, so the cadence is
+ * interval-bound at first and cost-bound later: the effective rate is
+ * `max(interval, tickCost + minIdleGap)` throughout.
  *
- * 700ms against a 3s window's measured 557ms leaves the cadence
- * interval-bound with headroom, rather than pinned to whatever the machine
- * happens to manage. `partialInFlight` still skips a tick outright if the
- * previous one hasn't finished, so slower hardware degrades to its own
- * natural rate instead of queueing.
+ * 700ms is therefore a floor rather than a target. It is left where it is
+ * because it is the right rate for the short dictations that make up most
+ * of them, and because lowering the ceiling instead - by shrinking the
+ * window - is what made the live transcript wrong. `partialInFlight` skips
+ * a tick outright if the previous one hasn't finished, so a long dictation,
+ * or slow hardware, degrades to its own natural rate instead of queueing.
  */
 export const DEFAULT_PARTIAL_INTERVAL_MS = 700
 /**
  * Bound on how much trailing audio a *partial* tick re-transcribes (see
  * `runPartialTranscription`'s window/commit logic), instead of the whole
- * session buffer. This is what keeps a tick's cost flat no matter how long
- * the session has been running - the fix for the "unbounded per-tick cost"
- * finding.
+ * session buffer. This is what keeps a tick's cost bounded no matter how
+ * long the session has been running.
  *
- * 3s rather than the earlier 4s, which buys ~175ms per tick (see the
- * measured table on DEFAULT_PARTIAL_INTERVAL_MS) and so lets the cadence
- * come down. Not shortened further: the recogniser sees only this window,
- * and less audio means less context for it to resolve a word against, with
- * more of the transcript's continuity resting on `stitchTranscript` at the
- * seams. 3s keeps a normal spoken phrase intact inside one window.
+ * 60s, up from 3s. The small window was the right answer for a transcriber
+ * whose cost was dominated by how much audio it was handed, and that has
+ * not been true since transcription moved to the recogniser (resources/
+ * asr.py). Measured on this machine against the live sidecar, best of three,
+ * warm:
+ *
+ *     audio     1s     5s    10s    20s    30s    60s   120s   160s   170s
+ *     cost   438ms  464ms  514ms  686ms  828ms  1283ms 2371ms 3405ms 10799ms
+ *
+ * ~430ms of every call is fixed and only ~16ms is spent per second of audio,
+ * so a 3s window cost 510ms to a whole 60s session's 1283ms. The window was
+ * saving about half a second a tick and paying for it with the entire
+ * quality of the live transcript, because 3s is far less context than the
+ * recogniser is built to use. Replayed against the real captures in
+ * `debug/`, a 26.8s dictation came back through 3s windows as "Process.
+ * Okay. you can go ahead and stop collecting audio. scripts as I think you
+ * have enough..." and, at 60s, exactly as the final pass renders it.
+ *
+ * So the window is now sized to cover a whole dictation rather than a
+ * phrase: 95% of 251 real dictations ran under 60s, and those now decode
+ * from the start of the session on every tick, with `committedText` never
+ * used and `stitchTranscript` never asked to join anything. What the
+ * teleprompter shows is what the final pass will produce.
+ *
+ * It stays a bound, for two reasons. Past 60s the cost is real (a tick then
+ * takes longer than `DEFAULT_PARTIAL_INTERVAL_MS`, so the live transcript
+ * updates at roughly its own speed - see that comment). And the recogniser
+ * has a cliff at ~165s where cost jumps 3x, which nothing should ever be
+ * allowed to walk into on a per-tick path.
  *
  * `endSession`'s final pass is unaffected - it still re-transcribes the
  * *entire* buffer once, for accuracy (see its doc comment).
  */
-export const DEFAULT_PARTIAL_WINDOW_MS = 3000
+export const DEFAULT_PARTIAL_WINDOW_MS = 60_000
 /**
  * How much already-committed audio a partial tick's window reaches back
  * into, so a word cut off right at the committed boundary gets a full
@@ -558,7 +584,23 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
       // every tick carries the full overlap it was designed to. The
       // `Math.max` below is unchanged and still caps the window, so a tick
       // that ran long is bounded exactly as before.
-      if (plainWindowStartMs + this.partialWindowOverlapMs > session.committedAudioMs) {
+      //
+      // Nothing is committed while the window still reaches back to the start
+      // of the session (`plainWindowStartMs === 0`). Committing means "this
+      // text is final, it will never be decoded again", and it is only ever
+      // forced on us by audio scrolling out of the window. With no audio
+      // scrolled out there is nothing to preserve, and freezing anyway
+      // preserves the *worst* reading there will ever be: the first tick of a
+      // session sees a few hundred ms of speech, and whatever it guessed from
+      // that used to be committed immediately and then carried, uncorrectable,
+      // through the entire dictation. Two real captures replayed through the
+      // old rule opened with a "Process." and a "Yeah." that were never said,
+      // both of them tick one, both permanent.
+      const anyAudioScrolledOut = plainWindowStartMs > 0
+      if (
+        anyAudioScrolledOut &&
+        plainWindowStartMs + this.partialWindowOverlapMs > session.committedAudioMs
+      ) {
         session.committedText = session.lastTickMergedText || session.committedText
         session.committedAudioMs = session.lastTickAudioMs
       }

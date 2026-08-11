@@ -231,23 +231,29 @@ Two UX refinements sit on top of the base `InferenceBackend` contract, both impl
 `LitertBackend`:
 
 - **Real-time streaming partials, over a bounded rolling window.** `LitertBackend.pushAudio` fires
-  a partial re-transcription tick every `DEFAULT_PARTIAL_INTERVAL_MS` (1.5s) of new audio, and each
+  a partial re-transcription tick every `DEFAULT_PARTIAL_INTERVAL_MS` (700ms) of new audio, and each
   tick streams its result in over the sidecar's SSE response as tokens arrive (via
   `ThrottledTextEmitter`, `src/main/backend/streamThrottle.ts`) instead of waiting for the whole
-  re-transcription to finish and emitting once. A partial tick does **not** re-transcribe the
-  entire accumulated buffer: per-tick cost would otherwise grow linearly with session length.
-  Instead, each tick only sends a bounded trailing **window** (`DEFAULT_PARTIAL_WINDOW_MS`, ~4s) of
-  audio, overlapping the previous window by `DEFAULT_PARTIAL_WINDOW_OVERLAP_MS` (~0.8s) so a word
-  cut off at the boundary gets a full second chance to be heard whole.
-  `src/main/backend/transcriptStitcher.ts`'s `stitchTranscript` (pure, unit-tested) then finds the
+  re-transcription to finish and emitting once. Each tick sends a bounded trailing **window**
+  (`DEFAULT_PARTIAL_WINDOW_MS`, 60s) of audio, so per-tick cost cannot grow without limit however
+  long the dictation runs. The window is sized to cover a whole dictation rather than a phrase:
+  95% of real dictations run under 60s, so in the normal case every tick re-transcribes the session
+  from the start and the live transcript is exactly what the final pass will produce. It was 3s
+  once, sized for a transcriber whose cost was dominated by how much audio it was handed, and that
+  stopped being true when transcription moved to the recogniser — a 3s window then saved about half
+  a second per tick and paid for it in accuracy, since the recogniser was being denied nearly all
+  its context. See `DEFAULT_PARTIAL_WINDOW_MS`'s comment for the measured numbers.
+  Past 60s, windows overlap the previous one by `DEFAULT_PARTIAL_WINDOW_OVERLAP_MS` (0.8s) so a word
+  cut off at the boundary gets a full second chance to be heard whole, and
+  `src/main/backend/transcriptStitcher.ts`'s `stitchTranscript` (pure, unit-tested) finds the
   repeated words at that overlap and dedupes them, so the _displayed_ text is always the full
-  transcript-so-far. Text from earlier windows is "committed" (fixed) once a later window's start
-  advances past it, similar to streaming-ASR "confirm on agreement" designs. This keeps every
-  tick's request cost roughly flat regardless of dictation length, at the cost of occasional
-  live-only seam artifacts, which `endSession`'s final pass (below) is unaffected by. A **spiral
+  transcript-so-far. Text from earlier windows is "committed" (fixed) only once audio has actually
+  scrolled out of the window — never while the window still reaches back to the start of the
+  session, since committing means "never decoded again" and doing it early froze whatever the very
+  first tick made of its first few hundred milliseconds. A **spiral
   guard** (`src/main/backend/partialTickScheduler.ts`'s `shouldLaunchPartialTick`, pure + unit-
   tested with an injectable clock) also enforces a minimum real-world idle gap
-  (`DEFAULT_MIN_PARTIAL_IDLE_GAP_MS`, 300ms) between a tick completing and the next one launching.
+  (`DEFAULT_MIN_PARTIAL_IDLE_GAP_MS`, 150ms) between a tick completing and the next one launching.
   Without it, a backlog of "new audio arrived while the last tick was still running" would launch
   the next tick with zero breathing room, pegging the CPU with back-to-back requests on slow
   hardware. Emits are throttled to ~100ms batches (`streamThrottleMs`) so a fast token stream
