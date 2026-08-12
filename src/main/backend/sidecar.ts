@@ -58,6 +58,46 @@ export function parseGpuCorroborationLine(line: string): GpuCorroborationEvidenc
   return null
 }
 
+/**
+ * Whether a line of managed-sidecar output says the GPU device itself is
+ * gone, rather than that one request failed.
+ *
+ * The distinction is the whole point. An ordinary request failure - a buffer
+ * too large for the model's attention, say - leaves the process perfectly
+ * healthy and the next request succeeds. A lost device does not: the ONNX
+ * Runtime session and the language model are both bound to a device that no
+ * longer exists, every subsequent request returns 500 forever, and the
+ * process stays alive throughout so nothing that watches for a dead child
+ * ever fires. Observed on a real machine, after which the app served errors
+ * indefinitely with no indication anything was wrong:
+ *
+ *     887A0007 The GPU will not respond to more commands ...
+ *       The calling application should re-create the device and continue.
+ *     While handling unexpected error type DeviceLost
+ *     RuntimeError: INTERNAL: INTERNAL: [Device] is lost.
+ *     887A0005 The GPU device instance has been suspended.
+ *
+ * Only Windows' `887A....` device-removal HRESULTs and the explicit
+ * device-lost phrasings count. Deliberately NOT matched: `80070057`
+ * (E_INVALIDARG, "The parameter is incorrect"), which is what an
+ * over-large buffer produces. That one is a bad request, the device is
+ * fine, and restarting the sidecar for it would turn a recoverable error
+ * into a multi-second outage on every occurrence.
+ *
+ * Exported so it is unit-testable without a GPU or a spawned process.
+ */
+export function isDeviceLostLine(line: string): boolean {
+  // DXGI device-removal reasons: HUNG (887A0006), REMOVED (887A0005),
+  // RESET (887A0007), DRIVER_INTERNAL_ERROR (887A0020). Matched as a family
+  // rather than one at a time - they differ only in whose fault it was, and
+  // the response to every one of them is the same.
+  if (/\b887A00[0-9A-F]{2}\b/i.test(line)) return true
+  if (line.includes('[Device] is lost')) return true
+  if (/\bDeviceLost\b/.test(line)) return true
+  if (line.includes('should re-create the device')) return true
+  return false
+}
+
 export interface SidecarOptions {
   mode: 'managed' | 'external'
   /** Base URL to use directly when mode === 'external'. */
@@ -486,6 +526,13 @@ export class Sidecar extends EventEmitter {
    * about *this* child's output, not the Sidecar instance overall.
    */
   private sawGpuCorroboration = false
+  /**
+   * Whether this child has already been killed for a lost GPU device (see
+   * `noteDeviceLoss`). Reset on every (re)spawn: the whole point of the
+   * restart is that the new child gets a fresh device, so it starts out
+   * entitled to lose it again.
+   */
+  private deviceLost = false
 
   constructor(private readonly options: SidecarOptions) {
     super()
@@ -651,6 +698,7 @@ export class Sidecar extends EventEmitter {
     this.lastOutputLines = []
     this.lastExitDetail = undefined
     this.sawGpuCorroboration = false
+    this.deviceLost = false
     this.markerRequired = commandReferencesServeGpuWrapper(args)
     log.info(
       `sidecar: marker rule = ${this.markerRequired ? 'required (command references serve_gpu.py)' : 'not required (command does not reference serve_gpu.py)'}`
@@ -885,7 +933,35 @@ export class Sidecar extends EventEmitter {
     for (const line of lines) {
       this.logChildLine('err', line)
       this.noteGpuCorroboration(line)
+      this.noteDeviceLoss(line)
     }
+  }
+
+  /**
+   * Kills the child when its GPU device has been lost (see
+   * `isDeviceLostLine`), so the ordinary crash-restart path can bring it back
+   * with a fresh one.
+   *
+   * Killing rather than restarting directly is the point: the child dying is
+   * the one event `scheduleRestart` already handles, with its backoff, its
+   * restart budget and its state reporting. A lost device is invisible to it
+   * only because the process stays alive - so the fix is to make the process
+   * die, not to build a second way back.
+   *
+   * Once per child, because a lost device produces a burst of these lines -
+   * the recogniser's and the language model's - and they are all one event.
+   */
+  private noteDeviceLoss(line: string): void {
+    if (this.deviceLost || this.stopping) return
+    if (this.options.mode !== 'managed') return
+    if (!isDeviceLostLine(line)) return
+    this.deviceLost = true
+    log.error(
+      `sidecar: the GPU device was lost - every request from here on would fail, ` +
+        `so the sidecar is being restarted (${line.trim()})`
+    )
+    this.setState('restarting', 'The GPU stopped responding. Restarting the engine…')
+    this.proc?.kill()
   }
 
   /**

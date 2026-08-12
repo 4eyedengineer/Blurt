@@ -10,6 +10,7 @@ import {
   describeMissingManagedBinary,
   isMissingManagedBinary,
   parseEffectiveBackendLine,
+  isDeviceLostLine,
   parseGpuCorroborationLine,
   PARENT_PID_ENV_VAR,
   renderManagedCommand,
@@ -38,6 +39,10 @@ import {
  *   - `TEST_MARKER=gpu|cpu`: which BLURT_EFFECTIVE_BACKEND value to
  *     print (defaults to "cpu" when TEST_EXIT_UNLESS_CPU governed the
  *     backend, else "gpu").
+ *   - `TEST_DEVICE_LOST_AFTER_MS=<n>`: prints a real captured device-lost
+ *     line to stderr after `n` ms and then keeps running and answering
+ *     requests - the failure shape where the process stays perfectly
+ *     healthy-looking while its GPU is gone.
  * Always binds the given `--port` and answers 200 to any request, so
  * `Sidecar`'s `GET /v1/models` readiness check succeeds.
  */
@@ -62,6 +67,13 @@ if (process.env.TEST_CORROBORATE === '1') {
 }
 const marker = process.env.TEST_MARKER || (forcedCpu ? 'cpu' : 'gpu')
 console.log('BLURT_EFFECTIVE_BACKEND=' + marker)
+if (process.env.TEST_DEVICE_LOST_AFTER_MS) {
+  setTimeout(() => {
+    process.stderr.write(
+      '[serve_gpu] transcription failed: 887A0007 The GPU will not respond to more commands.\\n'
+    )
+  }, Number(process.env.TEST_DEVICE_LOST_AFTER_MS))
+}
 http.createServer((_req, res) => { res.writeHead(200); res.end('{}') }).listen(port, '127.0.0.1')
 `
   )
@@ -69,6 +81,51 @@ http.createServer((_req, res) => { res.writeHead(200); res.end('{}') }).listen(p
 }
 
 describe('Sidecar auto-restart', () => {
+  /**
+   * The failure the crash-restart path could not see: the GPU device goes,
+   * the process stays alive and keeps answering `GET /v1/models` normally,
+   * and every request that needs the GPU returns 500 from then on. Nothing
+   * dies, so nothing restarts, and the app served errors indefinitely.
+   */
+  it('restarts a sidecar whose GPU device was lost, even though the process is still alive', async () => {
+    const scriptPath = writeFakeServeGpuScript()
+    const port = 18471
+    const states: string[] = []
+    const sidecar = new Sidecar({
+      mode: 'managed',
+      externalUrl: '',
+      managedCommand: '"{venvPython}" "{wrapperPath}" serve --port {port}',
+      modelPath: '',
+      port,
+      venvPython: process.execPath,
+      wrapperPath: scriptPath,
+      env: { TEST_DEVICE_LOST_AFTER_MS: '150' },
+      readyTimeoutMs: 3000,
+      readyPollIntervalMs: 25
+    })
+    sidecar.on('state', (state: string) => states.push(state))
+
+    try {
+      await sidecar.start()
+      expect(sidecar.getState()).toBe('ready')
+
+      // The device-lost line lands ~150ms in; the restart then waits out one
+      // backoff (1s) before respawning.
+      await vi.waitFor(() => expect(states).toContain('restarting'), {
+        timeout: 4000,
+        interval: 25
+      })
+      await vi.waitFor(() => expect(sidecar.getState()).toBe('ready'), {
+        timeout: 8000,
+        interval: 25
+      })
+      // Back on a fresh child, not the wedged one.
+      expect(states.filter((s) => s === 'ready')).toHaveLength(2)
+    } finally {
+      sidecar.stop()
+    }
+  }, 20000)
+
   it('does not restart a child that dies before ever becoming ready', async () => {
     const states: string[] = []
     const sidecar = new Sidecar({
@@ -335,6 +392,74 @@ describe('parseGpuCorroborationLine', () => {
   it('is case-sensitive against the confirmed literals', () => {
     expect(parseGpuCorroborationLine('selected adapter: NVIDIA GPU')).toBeNull()
     expect(parseGpuCorroborationLine('mainexecutorsettings: backend: gpu')).toBeNull()
+  })
+})
+
+/**
+ * A lost GPU device leaves the sidecar process alive and every request it
+ * serves from then on failing, which is the one failure shape nothing here
+ * was watching for - the crash-restart path only ever fired on a child that
+ * died. Observed on a real machine, after which the app returned 500s
+ * indefinitely with no indication anything was wrong.
+ *
+ * The lines below are the real captured ones.
+ */
+describe('isDeviceLostLine', () => {
+  it('matches the DXGI device-removal HRESULTs', () => {
+    expect(
+      isDeviceLostLine(
+        "[serve_gpu] transcription failed: Fail('[ONNXRuntimeError] : 1 : FAIL : " +
+          'DmlCommandRecorder.cpp(371) Exception(6) tid(2f48) 887A0007 The GPU will not ' +
+          'respond to more commands, most likely because some other application submitted ' +
+          "invalid commands.')"
+      )
+    ).toBe(true)
+    expect(
+      isDeviceLostLine(
+        'ExecutionProvider.cpp(952) Exception(8) tid(2f48) 887A0005 The GPU device ' +
+          'instance has been suspended. Use GetDeviceRemovedReason to determine the ' +
+          'appropriate action.'
+      )
+    ).toBe(true)
+  })
+
+  it("matches the language model's own report of the same event", () => {
+    expect(isDeviceLostLine('RuntimeError: INTERNAL: INTERNAL: [Device] is lost.')).toBe(true)
+    expect(
+      isDeviceLostLine(' - While handling unexpected error type DeviceLost when allowed errors')
+    ).toBe(true)
+  })
+
+  it('matches the driver telling us in words to re-create the device', () => {
+    expect(
+      isDeviceLostLine('The calling application should re-create the device and continue.')
+    ).toBe(true)
+  })
+
+  /**
+   * The one that must not match. `80070057` is E_INVALIDARG - what an
+   * over-large buffer produces (see FINAL_PASS_SEGMENT_MS). The device is
+   * fine, the next request succeeds, and restarting for it would turn a
+   * recoverable error into an outage every time one happened.
+   */
+  it('does not match an over-large-buffer failure, which leaves the device healthy', () => {
+    expect(
+      isDeviceLostLine(
+        '[serve_gpu] transcription failed: RuntimeException("[ONNXRuntimeError] : 6 : ' +
+          'RUNTIME_EXCEPTION : Non-zero status code returned while running Add node. ' +
+          "Name:'/layers.0/self_attn/Add_2' Status Message: MLOperatorAuthorImpl.cpp(2818) " +
+          'Exception(2) tid(2f48) 80070057 The parameter is incorrect.")'
+      )
+    ).toBe(false)
+  })
+
+  it('does not match ordinary output', () => {
+    expect(isDeviceLostLine('')).toBe(false)
+    expect(isDeviceLostLine('[asr] loaded parakeet from C:\\...\\recognizer')).toBe(false)
+    expect(isDeviceLostLine('127.0.0.1 - - [12/Aug/2026] "POST /blurt/transcribe" 200 -')).toBe(
+      false
+    )
+    expect(isDeviceLostLine('  MainExecutorSettings: backend: GPU')).toBe(false)
   })
 })
 

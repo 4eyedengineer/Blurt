@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import type { DictationEntry } from '@shared/types'
 import { formatTimestamp } from '../lib/format'
 import { copyToClipboard } from '../lib/clipboard'
-import { canRevertToCleaned } from '../lib/historyEntry'
+import { bestText, canRevertToCleaned } from '../lib/historyEntry'
 import { CopyIcon, SearchIcon, TrashIcon } from '../components/Icons'
 import './HistoryScreen.css'
 
@@ -43,7 +43,7 @@ export function HistoryScreen({ onOpenEntry }: HistoryScreenProps): React.JSX.El
   const [copiedId, setCopiedId] = useState<string | null>(null)
 
   const copy = useCallback(async (entry: DictationEntry) => {
-    const ok = await copyToClipboard(entry.displayText || entry.cleanedText)
+    const ok = await copyToClipboard(bestText(entry))
     if (!ok) return
     setCopiedId(entry.id)
     // A different row's copy button can be clicked before this timer fires -
@@ -104,9 +104,7 @@ export function HistoryScreen({ onOpenEntry }: HistoryScreenProps): React.JSX.El
               className="history-screen__item-main"
               onClick={() => onOpenEntry(entry)}
             >
-              <span className="history-screen__item-text">
-                {entry.displayText || entry.cleanedText}
-              </span>
+              <span className="history-screen__item-text">{bestText(entry)}</span>
               <span className="history-screen__item-meta">
                 <span>{formatTimestamp(entry.createdAt)}</span>
                 <span>{entry.wordCount} words</span>

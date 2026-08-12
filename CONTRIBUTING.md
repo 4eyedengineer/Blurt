@@ -379,17 +379,25 @@ Verified against a real `litert-lm` 0.14.0 pip install and a real Gemma 4 E2B mo
   already committed from earlier windows and emitted on `onPartialTranscript`. These requests are
   serialized: if the previous partial is still in flight when the next mark is hit, that tick is
   skipped rather than firing a second overlapping request.
-- `endSession` waits for any in-flight partial to finish, then pays for exactly one final
-  full-buffer transcription, for every session. There used to be a short-session shortcut that
-  reused an in-flight tick's result instead of re-transcribing, on the grounds that it covered the
-  same audio. That stopped holding once ticks became rolling-window: a tick sees only its window,
-  so reusing one would return a fragment as though it were the whole dictation.
+- `endSession` waits for any in-flight partial to finish, then pays for one final pass over the
+  whole buffer, for every session. There used to be a short-session shortcut that reused an
+  in-flight tick's result instead of re-transcribing, on the grounds that it covered the same
+  audio. That stopped holding once ticks became rolling-window: a tick sees only its window, so
+  reusing one would return a fragment as though it were the whole dictation. That final pass is
+  one request while the buffer fits in `FINAL_PASS_SEGMENT_MS` (60s) and successive stitched
+  segments beyond it. It is not one request at any size, because self-attention is quadratic in
+  audio length and a real 19m34s dictation did not slow down, it crashed DirectML outright.
 - `cleanup` sends a system prompt instructing the model to strip filler words
   (um/uh/like/you know), collapse self-corrections/repeated false starts, and fix
   punctuation/capitalization while preserving meaning, plus a custom-vocabulary hint built from
   `settings.customVocabulary`. Output is expected to be the cleaned text only. Note that this is
   the _only_ place custom vocabulary has any effect: the recogniser is handed a WAV and nothing
-  else, so those words cannot bias what is heard, only how it is spelled afterwards.
+  else, so those words cannot bias what is heard, only how it is spelled afterwards. Text longer
+  than `MAX_CLEANUP_CHARS` (`src/main/backend/textChunker.ts`) is split at sentence boundaries and
+  cleaned a chunk at a time, because the model's 4096-token context holds the prompt, the text and
+  the reply together — a 19041-character dictation sent as one request was rejected outright and
+  cleaned to nothing. Splitting is sound here because every decision cleanup makes is local to the
+  sentence it is in.
 - `transform` sends a mode-specific prompt (Key Points / Formal / Short / Long).
 - `voiceEdit` sends the text + the spoken/typed command and expects only the edited text back.
 - All four strip a defensive `stripModelPreamble()` pass over the response. It removes
@@ -408,7 +416,15 @@ Verified against a real `litert-lm` 0.14.0 pip install and a real Gemma 4 E2B mo
   `backend:session-error` event.
 - `Sidecar` (`src/main/backend/sidecar.ts`) auto-restarts a managed process up to 3 times with
   exponential backoff before giving up and reporting a fatal error; the header status pill
-  reflects `starting` / `ready` / `error` throughout.
+  reflects `starting` / `ready` / `error` throughout. That path is triggered by the child dying,
+  so it also watches the child's stderr for a lost GPU device (`isDeviceLostLine`) and kills the
+  process itself when it sees one — a device loss leaves the process alive and healthy-looking
+  while every request that needs the GPU returns 500 forever, so without this the app serves
+  errors indefinitely and nothing notices. Killing rather than restarting directly is deliberate:
+  a dead child is the one event the restart path already handles, so this makes the process die
+  rather than building a second way back. An ordinary over-large-buffer failure is explicitly not
+  matched — the device is fine there, and restarting for it would turn a recoverable error into
+  an outage.
 - `portGuard.ts` refuses to spawn a managed sidecar on a port a foreign, unidentified process
   already occupies, naming the PID in the error rather than silently trusting whatever answers
   that port. A pid-file lets it recognize and reclaim a stale sidecar of its own left over from a

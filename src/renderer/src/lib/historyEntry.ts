@@ -22,3 +22,24 @@ export function canRevertToCleaned(
 ): boolean {
   return entry.cleanedText !== '' && entry.displayText !== entry.cleanedText
 }
+
+/**
+ * The best text an entry actually holds, for showing and for copying.
+ *
+ * Normally that is `displayText`, and for an entry that was never transformed
+ * it equals `cleanedText`. The raw transcript is the last resort, and it
+ * earns its place: cleanup can fail on its own after transcription has
+ * succeeded, and an entry then stores a full transcript alongside empty
+ * cleaned/display text. A 19m34s dictation landed in exactly that state - the
+ * row rendered blank, said "0 words", and its copy button put nothing on the
+ * clipboard, while the 19041 characters it was holding sat one field away.
+ *
+ * Showing what the entry has is the honest reading of it. Showing nothing
+ * claims the dictation was lost, which is a stronger and less accurate claim
+ * than the data supports.
+ */
+export function bestText(
+  entry: Pick<DictationEntry, 'displayText' | 'cleanedText' | 'rawTranscript'>
+): string {
+  return entry.displayText || entry.cleanedText || entry.rawTranscript
+}

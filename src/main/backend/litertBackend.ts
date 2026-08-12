@@ -32,6 +32,7 @@ import { applyVocabularyCorrections, parseVocabulary } from '../../shared/vocabu
 import { shouldLaunchPartialTick } from './partialTickScheduler'
 import { ThrottledTextEmitter } from './streamThrottle'
 import { stitchTranscript } from './transcriptStitcher'
+import { MAX_CLEANUP_CHARS, splitForCleanup } from './textChunker'
 import { log } from '../log'
 
 /**
@@ -103,8 +104,8 @@ export const DEFAULT_PARTIAL_INTERVAL_MS = 700
  * has a cliff at ~165s where cost jumps 3x, which nothing should ever be
  * allowed to walk into on a per-tick path.
  *
- * `endSession`'s final pass is unaffected - it still re-transcribes the
- * *entire* buffer once, for accuracy (see its doc comment).
+ * `endSession`'s final pass still covers the *entire* buffer, for accuracy,
+ * in segments of `FINAL_PASS_SEGMENT_MS` (see its doc comment).
  */
 export const DEFAULT_PARTIAL_WINDOW_MS = 60_000
 /**
@@ -114,6 +115,39 @@ export const DEFAULT_PARTIAL_WINDOW_MS = 60_000
  * then dedupes the resulting repeated words at the seam.
  */
 export const DEFAULT_PARTIAL_WINDOW_OVERLAP_MS = 800
+/**
+ * Largest slice of audio `endSession`'s final pass will ask the recogniser
+ * to decode in one request. Longer buffers are decoded in successive
+ * segments of this length and stitched (see `transcribeWholeBuffer`).
+ *
+ * The final pass used to be one request for the whole session, however long
+ * it was, and that is a promise the recogniser cannot keep. Self-attention
+ * is quadratic in audio length, and on a real 19m34s dictation it did not
+ * degrade, it failed outright:
+ *
+ *     [serve_gpu] transcription failed: RUNTIME_EXCEPTION : Non-zero status
+ *     code returned while running Add node. Name:'/layers.0/self_attn/Add_2'
+ *     ... DmlExecutionProvider ... 80070057 The parameter is incorrect.
+ *
+ * The failure has a run-up rather than an edge. Measured on this machine,
+ * cost tracks ~16ms per second of audio up to 160s (3405ms) and then breaks
+ * step at 170s (10799ms) - already 3x, well before the size that kills it.
+ *
+ * The run-up is also cumulative, which is the part worth being careful
+ * about. Sending oversized buffers does not just fail one request at a time:
+ * repeating it degraded every subsequent decode roughly 4x (a 60s segment
+ * going from ~1.4s to ~5.7s) and eventually took the GPU device down
+ * altogether, killing the language model along with the recogniser. See
+ * `isDeviceLostLine` in sidecar.ts for what happens then.
+ *
+ * 60s therefore, matching `DEFAULT_PARTIAL_WINDOW_MS`: it costs a measured
+ * ~1.4s, it sits far below the first sign of trouble rather than close to
+ * it, and it is a size every partial tick of every long dictation already
+ * exercises in production. Measured end to end on a 19.6-minute buffer: 20
+ * segments, no failures, 28.9s of decoding, mean 1444ms and flat from the
+ * first segment to the last.
+ */
+export const FINAL_PASS_SEGMENT_MS = 60_000
 /**
  * Extra ms of audio kept in `LitertSession.recentChunks` beyond
  * `partialWindowMs + partialWindowOverlapMs`, so normal ms-rounding/jitter
@@ -461,6 +495,59 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
     return text
   }
 
+  /**
+   * `endSession`'s final pass over the whole session buffer, in segments no
+   * longer than `FINAL_PASS_SEGMENT_MS` (see that constant for the crash
+   * this exists to prevent).
+   *
+   * Segments overlap by `partialWindowOverlapMs` and are joined with the same
+   * `stitchTranscript` the live path uses, so a word falling on a boundary is
+   * heard whole by the next segment and the repeat is deduped rather than
+   * shown twice. Short sessions - almost all of them - take the single-request
+   * path and are byte-for-byte unchanged.
+   *
+   * Text streams out segment by segment, so a long dictation shows its
+   * transcript filling in rather than sitting on a frozen screen for the
+   * half-minute the decode takes.
+   */
+  private async transcribeWholeBuffer(
+    session: LitertSession,
+    samples: Int16Array,
+    onStreamText: (text: string) => void
+  ): Promise<string> {
+    const segmentLength = Math.floor((FINAL_PASS_SEGMENT_MS * session.sampleRate) / 1000)
+    if (samples.length <= segmentLength) {
+      return this.transcribeSamplesStreaming(session, samples, onStreamText)
+    }
+
+    const overlapLength = Math.floor((this.partialWindowOverlapMs * session.sampleRate) / 1000)
+    let joined = ''
+    let start = 0
+    while (start < samples.length) {
+      const end = Math.min(samples.length, start + segmentLength)
+      const soFar = joined
+      const segmentText = await this.transcribeSamplesStreaming(
+        session,
+        samples.subarray(start, end),
+        (streamed) => {
+          // Same rule as a partial tick: a segment that decoded to nothing is
+          // an absence of an update, and `stitchTranscript(soFar, '')` would
+          // hand back `soFar` as if it were news.
+          if (!streamed) return
+          onStreamText(stitchTranscript(soFar, streamed))
+        }
+      )
+      if (segmentText) joined = stitchTranscript(soFar, segmentText)
+      if (end >= samples.length) break
+      // Step back by the overlap, never past where this segment began, so a
+      // sample rate low enough to make the overlap the whole segment cannot
+      // stall the loop.
+      start = Math.max(start + 1, end - overlapLength)
+    }
+    onStreamText(joined)
+    return joined
+  }
+
   private vocabulary(): ReturnType<typeof parseVocabulary> {
     return parseVocabulary(this.options.getVocabulary?.())
   }
@@ -717,8 +804,9 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
     // otherwise. Bounded by requestTimeoutMs so a stuck tick can't hang
     // endSession forever.
     //
-    // Every session then pays exactly one full-buffer pass below, including
-    // short ones. There used to be a short-session shortcut that reused an
+    // Every session then pays for a fresh pass over the whole buffer below
+    // (`transcribeWholeBuffer`, one request or several), including short
+    // ones. There used to be a short-session shortcut that reused an
     // already-in-flight tick's result instead, on the grounds that it
     // covered the same audio a fresh pass would. That stopped being true
     // when ticks and the final pass stopped being the same model: a tick
@@ -754,7 +842,7 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
       // already marked `ended` so this is unambiguously the last update the
       // renderer will see for it, rather than needing a separate IPC event
       // just for "the final one is streaming too".
-      return await this.transcribeSamplesStreaming(session, samples, (text) => {
+      return await this.transcribeWholeBuffer(session, samples, (text) => {
         session.lastTranscript = text
         this.emitter.emit('partial', session.id, text)
       })
@@ -783,18 +871,47 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
     this.emitter.emit('session-error', sessionId, toBackendError(err))
   }
 
+  /**
+   * Cleans dictated text, in as many requests as it takes.
+   *
+   * Long dictations do not fit in one: the model's context holds the prompt,
+   * the text and the reply together, so past a few thousand characters a
+   * single request is rejected outright and the whole dictation comes back
+   * empty (see textChunker.ts for the measured failure). Text over the limit
+   * is split at sentence boundaries and each piece cleaned on its own, which
+   * cleanup can afford - every decision it makes is local to the sentence
+   * it is in.
+   */
   async cleanup(text: string, operationId?: string): Promise<string> {
     if (isBlank(text)) return this.refuseBlankRewrite('cleanup')
-    const request = buildCleanupRequest({
-      model: this.options.modelId,
-      text,
-      // Spellings only. A `heard -> wanted` correction has already been
-      // applied to the transcript by the time this runs, and putting it in
-      // the prompt as well would spend budget telling the model to fix
-      // something that is no longer there.
-      vocabulary: this.vocabulary().spellings
-    })
-    return this.runStreamingRequest(request, operationId)
+
+    const chunks = splitForCleanup(text)
+    if (chunks.length > 1) {
+      log.info(
+        `litertBackend: cleanup input is ${text.length} chars - splitting into ` +
+          `${chunks.length} requests (limit ${MAX_CLEANUP_CHARS} chars each)`
+      )
+    }
+
+    const cleaned: string[] = []
+    for (const chunk of chunks) {
+      const request = buildCleanupRequest({
+        model: this.options.modelId,
+        text: chunk,
+        // Spellings only. A `heard -> wanted` correction has already been
+        // applied to the transcript by the time this runs, and putting it in
+        // the prompt as well would spend budget telling the model to fix
+        // something that is no longer there.
+        vocabulary: this.vocabulary().spellings
+      })
+      // Each chunk streams on top of the ones already done, so a long
+      // dictation fills the screen in as it is cleaned rather than showing
+      // only the piece currently in flight.
+      const done = cleaned.join(' ')
+      const prefix = done ? `${done} ` : ''
+      cleaned.push(await this.runStreamingRequest(request, operationId, prefix))
+    }
+    return cleaned.join(' ')
   }
 
   async transform(text: string, mode: TransformMode, operationId?: string): Promise<string> {
@@ -832,10 +949,17 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
    * cleanup/transform/voiceEdit, all of which share the same "rewrite this
    * text" shape. Skips the throttled emitter entirely when no
    * `operationId` is given (nothing is listening for it).
+   *
+   * `streamPrefix` is text already finished by an earlier request in the same
+   * operation - prepended to everything streamed out, so a multi-request
+   * cleanup reads as one growing document rather than restarting from blank
+   * at each chunk. It is not part of the return value, which is only ever
+   * this request's own reply.
    */
   private async runStreamingRequest(
     request: ChatCompletionRequestBody,
-    operationId?: string
+    operationId?: string,
+    streamPrefix = ''
   ): Promise<string> {
     if (!operationId) {
       const raw = await this.enqueue(() => this.chatCompletion(request))
@@ -847,10 +971,12 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
       emit: (text) => this.emitter.emit('text-stream-progress', operationId, text)
     })
     const raw = await this.enqueue(() =>
-      this.chatCompletion(request, (accumulated) => throttled.push(stripModelPreamble(accumulated)))
+      this.chatCompletion(request, (accumulated) =>
+        throttled.push(streamPrefix + stripModelPreamble(accumulated))
+      )
     )
     const text = stripModelPreamble(raw)
-    throttled.flush(text)
+    throttled.flush(streamPrefix + text)
     return text
   }
 

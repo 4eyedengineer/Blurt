@@ -3,8 +3,10 @@ import {
   DEFAULT_PARTIAL_INTERVAL_MS,
   DEFAULT_PARTIAL_WINDOW_MS,
   DEFAULT_PARTIAL_WINDOW_OVERLAP_MS,
+  FINAL_PASS_SEGMENT_MS,
   LitertBackend
 } from './litertBackend'
+import { MAX_CLEANUP_CHARS } from './textChunker'
 
 /** Encodes one OpenAI-style `chat.completion.chunk` SSE event carrying `delta`. */
 function sseChunk(delta: string): string {
@@ -694,6 +696,79 @@ describe('LitertBackend - endSession on a longer (multi-window) session', () => 
     expect(fetchMock).toHaveBeenCalledTimes(5) // 3 + the in-flight tick + one extra full pass
     expect(final).toBe('word5')
   })
+
+  /**
+   * The final pass used to be one request for the whole session however long
+   * it was, and on a real 19m34s dictation the recogniser did not degrade, it
+   * failed: `RUNTIME_EXCEPTION ... '/layers.0/self_attn/Add_2' ... 80070057
+   * The parameter is incorrect`, from DirectML, on an attention matrix that
+   * is quadratic in audio length. `endSession` fell back to the live
+   * transcript, cleanup then blew Gemma's context on it, and twenty minutes
+   * of speech produced nothing at all.
+   *
+   * So a buffer past `FINAL_PASS_SEGMENT_MS` is decoded in segments of that
+   * length and stitched, exactly as the live path stitches its windows.
+   */
+  it('decodes a session longer than one segment in overlapping segments, and joins them', async () => {
+    const perSegment = [
+      'alpha bravo charlie',
+      'charlie delta echo',
+      'echo foxtrot golf',
+      'golf hotel'
+    ]
+    let call = 0
+    fetchMock.mockImplementation(async () => makeTranscriptResponse(perSegment[call++]))
+
+    const sampleRate = 1000 // 1 sample == 1ms
+    const backend = new LitertBackend({
+      getBaseUrl: () => 'http://test-sidecar',
+      modelId: 'e2b',
+      // Far beyond the audio pushed below, so no partial tick ever fires and
+      // every request counted here belongs to the final pass.
+      partialIntervalMs: 10_000_000,
+      partialWindowOverlapMs: 800,
+      minPartialIdleGapMs: 0,
+      streamThrottleMs: 1,
+      requestTimeoutMs: 5000
+    })
+
+    const sessionId = await backend.startSession({ sampleRate })
+    // 200s of audio: three full segments and a short remainder.
+    backend.pushAudio(sessionId, tone(200_000))
+    const final = await backend.endSession(sessionId)
+
+    expect(fetchMock).toHaveBeenCalledTimes(4)
+    const segmentMs = fetchMock.mock.calls.map((call) => audioMsFromFetchCall(call, sampleRate))
+    // Each segment is capped, and each after the first starts 800ms back
+    // inside its predecessor so a word on the boundary is heard whole.
+    expect(segmentMs).toEqual([60_000, 60_000, 60_000, 22_400])
+    for (const ms of segmentMs) {
+      expect(ms).toBeLessThanOrEqual(FINAL_PASS_SEGMENT_MS)
+    }
+    // The repeated word at each seam is deduped, not shown twice.
+    expect(final).toBe('alpha bravo charlie delta echo foxtrot golf hotel')
+  })
+
+  /** A session that fits in one segment must still be one request. */
+  it('sends a session shorter than one segment as a single request', async () => {
+    fetchMock.mockImplementation(async () => makeTranscriptResponse('short and sweet'))
+
+    const backend = new LitertBackend({
+      getBaseUrl: () => 'http://test-sidecar',
+      modelId: 'e2b',
+      partialIntervalMs: 10_000_000,
+      minPartialIdleGapMs: 0,
+      streamThrottleMs: 1,
+      requestTimeoutMs: 5000
+    })
+
+    const sessionId = await backend.startSession({ sampleRate: 1000 })
+    backend.pushAudio(sessionId, tone(30_000))
+    const final = await backend.endSession(sessionId)
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(final).toBe('short and sweet')
+  })
 })
 
 /**
@@ -714,6 +789,93 @@ describe('LitertBackend - endSession on a longer (multi-window) session', () => 
  * run, which is exactly the non-determinism that made this bug intermittent
  * in the first place.
  */
+/**
+ * A 19m34s dictation reached the model with 19041 characters of transcript
+ * in one request and was rejected outright - `Input token ids are too long.
+ * Exceeding the maximum number of tokens allowed: 4840 >= 4096` - so twenty
+ * minutes of speech cleaned to nothing at all. The context holds the prompt,
+ * the text and the reply together, so the input has to be kept under half of
+ * it (see textChunker.ts).
+ */
+describe('LitertBackend - cleanup splits text too long for one request', () => {
+  let fetchMock: ReturnType<typeof vi.fn>
+
+  beforeEach(() => {
+    fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  function makeBackend(): LitertBackend {
+    return new LitertBackend({
+      getBaseUrl: () => 'http://test-sidecar',
+      modelId: 'e2b',
+      streamThrottleMs: 1,
+      requestTimeoutMs: 5000
+    })
+  }
+
+  /** The user text of a captured chat-completions call. */
+  function userTextFromCall(call: unknown[]): string {
+    const body = JSON.parse((call[1] as { body: string }).body)
+    return body.messages.find((m: { role: string }) => m.role === 'user').content
+  }
+
+  it('sends an ordinary dictation as exactly one request', async () => {
+    fetchMock.mockImplementation(async () => makeStreamingResponse(['clean text']))
+
+    const result = await makeBackend().cleanup('Um, a short dictation.')
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(result).toBe('clean text')
+  })
+
+  it('splits a dictation longer than the limit and joins the cleaned pieces', async () => {
+    let call = 0
+    fetchMock.mockImplementation(async () => makeStreamingResponse([`piece${++call}`]))
+
+    // Comfortably over the limit, with sentence boundaries to split on.
+    const sentence = 'This is one sentence of an extremely long dictation. '
+    const text = sentence.repeat(Math.ceil((MAX_CLEANUP_CHARS * 2.5) / sentence.length))
+    const result = await makeBackend().cleanup(text)
+
+    expect(fetchMock.mock.calls.length).toBeGreaterThan(1)
+    for (const call of fetchMock.mock.calls) {
+      expect(userTextFromCall(call).length).toBeLessThanOrEqual(MAX_CLEANUP_CHARS)
+    }
+    // Every request's reply is kept, in order - nothing is dropped on the
+    // floor, which is what an unsplit request did with the whole dictation.
+    const expected = fetchMock.mock.calls.map((_, i) => `piece${i + 1}`).join(' ')
+    expect(result).toBe(expected)
+  })
+
+  /**
+   * A split cleanup still has to look like one operation to whoever is
+   * watching it stream, or the screen would blank and restart at every chunk
+   * boundary - showing only the piece in flight, not the document so far.
+   */
+  it('streams each chunk on top of the chunks already finished', async () => {
+    let call = 0
+    fetchMock.mockImplementation(async () => makeStreamingResponse([`piece${++call}`]))
+
+    const sentence = 'This is one sentence of an extremely long dictation. '
+    const text = sentence.repeat(Math.ceil((MAX_CLEANUP_CHARS * 2.5) / sentence.length))
+
+    const backend = makeBackend()
+    const streamed: string[] = []
+    backend.onTextStreamProgress((_id, progress) => streamed.push(progress))
+    const result = await backend.cleanup(text, 'op-1')
+
+    expect(streamed.length).toBeGreaterThan(1)
+    // Never goes backwards, and ends on the whole thing.
+    expect(streamed.every((s, i) => i === 0 || s.length >= streamed[i - 1].length)).toBe(true)
+    expect(streamed[streamed.length - 1]).toBe(result)
+  })
+})
+
 describe('LitertBackend - blank input is never sent to a rewrite model', () => {
   let fetchMock: ReturnType<typeof vi.fn>
 
