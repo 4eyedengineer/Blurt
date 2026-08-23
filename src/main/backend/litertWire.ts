@@ -99,10 +99,11 @@ Remove disfluency:
 
 Change nothing else:
 - Keep contractions as spoken.
-- Keep the speaker's own words. No synonyms.
+- Keep the speaker's own words. No synonyms. Do not add words.
 - Keep hedges and qualifiers.
 - Keep sentence structure, order and boundaries.
 - Keep the existing punctuation and capitalization.
+- A word or phrase that makes no sense stays exactly as written. Do not guess what was meant.
 
 Write numbers as digits. Spoken "point" is a decimal point ("three point six" -> "3.6"); spoken "dot" separates version numbers ("one dot four dot two" -> "1.4.2"). Never spell a number out as words. Leave a number as a word only where it is not a quantity ("one of them", "no one").
 

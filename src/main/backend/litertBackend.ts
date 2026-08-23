@@ -33,6 +33,7 @@ import { shouldLaunchPartialTick } from './partialTickScheduler'
 import { ThrottledTextEmitter } from './streamThrottle'
 import { stitchTranscript } from './transcriptStitcher'
 import { MAX_CLEANUP_CHARS, splitForCleanup } from './textChunker'
+import { collapseRepeatedPhrases } from './repeatedPhrases'
 import { log } from '../log'
 
 /**
@@ -885,7 +886,10 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
   async cleanup(text: string, operationId?: string): Promise<string> {
     if (isBlank(text)) return this.refuseBlankRewrite('cleanup')
 
-    const chunks = splitForCleanup(text)
+    // A repeated phrase is collapsed before the model sees it - see
+    // repeatedPhrases.ts for the dictation that flipped meaning when the
+    // model was left to do this itself.
+    const chunks = splitForCleanup(collapseRepeatedPhrases(text))
     if (chunks.length > 1) {
       log.info(
         `litertBackend: cleanup input is ${text.length} chars - splitting into ` +

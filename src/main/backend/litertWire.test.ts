@@ -329,6 +329,13 @@ describe('cleanup prompt after the recogniser change', () => {
     const s = system()
     expect(s).toMatch(/contraction/i) // "It's" -> "It is"
     expect(s).toMatch(/synonym/i) // "as" -> "because"
+    // Measured against the shipped prompt on real dictations: "excavators
+    // able to spin" gained an "are", "such that" became "so that", a
+    // truncated "determin" became "decision", and recogniser noise "two
+    // GGPPP users" became "two thousand users" - a number never spoken.
+    // Both lines below removed every one of those in a live comparison.
+    expect(s).toMatch(/do not add words/i)
+    expect(s).toMatch(/makes no sense stays exactly as written/i)
     expect(s).toMatch(/hedge|qualifier/i) // dropped "really", "sort of"
   })
 

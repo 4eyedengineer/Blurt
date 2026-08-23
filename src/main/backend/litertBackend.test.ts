@@ -824,6 +824,24 @@ describe('LitertBackend - cleanup splits text too long for one request', () => {
     return body.messages.find((m: { role: string }) => m.role === 'user').content
   }
 
+  /**
+   * "fix the pre existing pre existing test issues" reached the model as
+   * written and came back "fix the existing test issues" - the opposite
+   * request. Two prompt rewordings did not change that, so the repeat is
+   * collapsed here before the request is built (see repeatedPhrases.ts).
+   */
+  it('collapses a repeated phrase before the model sees it', async () => {
+    fetchMock.mockImplementation(async () => makeStreamingResponse(['ok']))
+
+    await makeBackend().cleanup(
+      'Can you fix the pre existing pre existing test issues with the offline sync module?'
+    )
+
+    expect(userTextFromCall(fetchMock.mock.calls[0])).toBe(
+      'Can you fix the pre existing test issues with the offline sync module?'
+    )
+  })
+
   it('sends an ordinary dictation as exactly one request', async () => {
     fetchMock.mockImplementation(async () => makeStreamingResponse(['clean text']))
 

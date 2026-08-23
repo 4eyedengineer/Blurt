@@ -397,6 +397,13 @@ Verified against a real `litert-lm` 0.14.0 pip install and a real Gemma 4 E2B mo
   cleaned a chunk at a time, because the model's 4096-token context holds the prompt, the text and
   the reply together — a 19041-character dictation sent as one request was rejected outright and
   cleaned to nothing. Splitting is sound here because every decision cleanup makes is local to the
+  Before any of that, an adjacent repeated _phrase_ (`pre existing pre existing`) is collapsed in code
+  (`src/main/backend/repeatedPhrases.ts`) rather than left to the model, which turned that real
+  dictation into `fix the existing test issues` and kept doing so through two prompt rewordings.
+  Single-word repeats stay with the model, which handles them and where legitimate doubles (`that
+that`) exist. The prompt also tells the model that nonsense stays as written: measured on real
+  dictations, it had been turning recogniser noise into confident words (`two GGPPP users` became
+  `two thousand users`) and swapping words it understood perfectly well (`such that` to `so that`).
   sentence it is in.
 - `transform` sends a mode-specific prompt (Key Points / Formal / Short / Long).
 - `voiceEdit` sends the text + the spoken/typed command and expects only the edited text back.
