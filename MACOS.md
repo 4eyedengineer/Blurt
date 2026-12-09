@@ -2,10 +2,9 @@
 
 **macOS support is implemented but has not been run on real Apple Silicon hardware.** The
 darwin-specific logic - venv/Python discovery (`venvResolver.ts`, `firstRunSetup.ts`), Accessibility
-gating (`pushToTalkController.ts`), Cmd+V paste injection (`paste.ts`), the tray/menu-bar icon
-(`tray.ts`), and macOS process lookups (`portGuard.ts`) - is unit-tested by parameterizing pure
-functions with `platform: 'darwin'` and asserting their output. That's real coverage, and it's more
-than nothing, but a test asserting `venvPathsFor(dir, 'darwin')` returns the right posix path is not
+gating (`pushToTalkController.ts`), Cmd+V paste injection (`paste.ts`), and the tray/menu-bar icon
+(`tray.ts`) - is unit-tested by parameterizing pure functions with `platform: 'darwin'` and
+asserting their output. That's real coverage, and it's more than nothing, but a test asserting `venvPathsFor(dir, 'darwin')` returns the right posix path is not
 the same thing as watching venv creation actually happen on a Mac. Nobody on this project owns
 Apple Silicon hardware, so nothing below has actually been launched, clicked through,
 GPU-benchmarked, signed, or notarized on a real machine. Treat this document as an accurate account
@@ -20,13 +19,14 @@ section for the wire-protocol/architecture background; this doc is the macOS-spe
 deliberately does not mirror [WINDOWS.md](WINDOWS.md) section-for-section - there's no registry, no
 NSIS installer, a real OS permissions model instead of none, and Python is found by absolute path
 instead of a `py` launcher. Where the mechanism really is identical to Windows (the GPU wrapper
-script, the effective-backend marker, the model download/import flow), this says so and points at
+script, the effective-backend marker, the model download flow), this says so and points at
 WINDOWS.md rather than repeating it.
 
-## 1. Install Python 3.10+
+## 1. Install Python 3.11+
 
 Blurt provisions its own Python virtual environment on first launch (see "Run in dev" below) - it
-just needs a real Python 3.10 or newer already present on the machine to create that venv from.
+just needs a real Python 3.11 or newer already present on the machine to create that venv from.
+(3.11 rather than 3.10 because the pinned `onnxruntime` that runs the speech recogniser requires it.)
 Get one with Homebrew:
 
 ```sh
@@ -44,17 +44,17 @@ it's the Xcode Command Line Tools' stub. If the Command Line Tools aren't instal
 doesn't fail with a normal error - it pops a blocking system dialog asking whether to install the
 Command Line Tools, which is not what you want in the middle of a background probe (see "Run in
 dev" below) or when you're just trying to check a version number in Terminal. If the Command Line
-Tools _are_ installed, its bundled Python has never shipped 3.10 or newer anyway. Blurt's own
+Tools _are_ installed, its bundled Python has never shipped 3.11 or newer anyway. Blurt's own
 Python discovery (`src/main/runtime/firstRunSetup.ts`) knows about this and deliberately never
 probes `/usr/bin/python3` at all.
 
 ## 2. Install Node.js
 
-Blurt needs **Node.js >= 20.19.0, or >= 22.12.0** - the same requirement as Windows, for the same
-reason (Vite's config loader calls Node's `crypto.hash()`, added in 21.7.0 and backported to
-20.12.0; anything in the 20.12-20.18 or 21.0-21.6 ranges fails immediately with `TypeError:
-crypto.hash is not a function`). See [WINDOWS.md](WINDOWS.md) step 2 for the full version-range
-detail if you land in that gap.
+Blurt needs **Node.js >= 22.12.0** - the same requirement as Windows, for the same reason (the
+`electron` package's own `engines` floor; and below Vite's floor, Vite's config loader calls Node's
+`crypto.hash()`, added in 21.7.0 and backported to 20.12.0, so anything in the 20.12-20.18 or
+21.0-21.6 ranges fails immediately with `TypeError: crypto.hash is not a function`). See
+[WINDOWS.md](WINDOWS.md) step 2 for the full version-range detail if you land in that gap.
 
 ```sh
 brew install node
@@ -84,38 +84,40 @@ dev mode too, on both win32 and darwin (`isRuntimeManagedPlatform`) - it never c
 `~/Library/Application Support/Blurt/venv`:
 
 1. Shows a setup window with a step list and a live log.
-2. Finds a Python 3.10+ interpreter by probing absolute paths, in order, until one succeeds:
+2. Finds a Python 3.11+ interpreter by probing absolute paths, in order, until one succeeds:
    Homebrew's `python3.12`, `python3.11`, then `python3` (three candidates, all under
    `/opt/homebrew/bin` - the Apple Silicon prefix; Blurt ships arm64-only, so Intel Homebrew's
    `/usr/local` is never checked), then python.org's Framework install path at `3.12` then `3.11`
    (two more candidates, no unversioned fallback there), and only then a bare `python3`/`python`
    off `PATH` as a last resort (two final candidates). Each probe is killed after 5 seconds if it
    hangs, so a wedged interpreter can't hang Blurt's startup with nothing on screen to explain why.
-   `/usr/bin/python3` is never one of the candidates - see "Install Python 3.10+" above for why.
+   `/usr/bin/python3` is never one of the candidates - see "Install Python 3.11+" above for why.
 3. Creates the venv at `~/Library/Application Support/Blurt/venv` (`python -m venv`).
-4. Upgrades pip, then installs the pinned `litert-lm==0.14.0` into it - the same version pin
-   Windows uses (`LITERT_LM_PINNED_VERSION` in `src/main/runtime/firstRunSetup.ts` is a single
-   constant, not platform-conditional).
+4. Upgrades pip, then installs the pinned runtime packages into it in one `pip install`: `litert-lm`,
+   `onnxruntime`, `onnx-asr` and `numpy`. The pins are `runtimePipSpecs` in
+   `src/main/runtime/venvResolver.ts`; they match Windows except that Windows installs
+   `onnxruntime-directml` where macOS installs the stock `onnxruntime`.
 
-If no Python 3.10+ can be found, Blurt shows a hard error screen with this exact text
+If no Python 3.11+ can be found, Blurt shows a hard error screen with this exact text
 (`noPythonFoundMessage('darwin')`):
 
-> No Python 3.10+ installation was found. Install it with Homebrew ("brew install python@3.12") or
+> No Python 3.11+ installation was found. Install it with Homebrew ("brew install python@3.12") or
 > a python.org installer for macOS, then relaunch Blurt. (macOS's built-in /usr/bin/python3 is just
 > an Xcode Command Line Tools stub, not a full interpreter, so it does not count.)
 
 **Where things live.** On Windows, the runtime venv (`%LOCALAPPDATA%\Blurt`) and the app's own data
 (`%APPDATA%\blurt` - settings, history, models) are two different directories. On macOS they are
 the same directory: `app.getPath('userData')` and the runtime base dir both resolve to
-`~/Library/Application Support/Blurt`, so `venv/`, `settings.json`, `history.json`, `models/`,
+`~/Library/Application Support/Blurt`, so `venv/`, `settings.json`, `history.json`,
 `litert-lm-home/` (the app's own sandboxed `LITERT_LM_DIR`, separate from your real
-`~/.litert-lm`), and `logs/main.log` all sit side by side in one folder. `venvResolver.ts` derives
+`~/.litert-lm`, holding `models/<alias>/model.litertlm`), and `logs/main.log` all sit side by side
+in one folder. `venvResolver.ts` derives
 the venv location independently rather than reusing `app.getPath('userData')` directly, so the two
 paths agreeing on macOS is a coincidence, not a code dependency - don't build tooling that assumes
 it.
 
 Once the setup window closes, open **Settings** and hit Download on a model exactly as on Windows;
-the in-app downloader resolves and imports it via the venv's own `litert-lm` CLI, same as
+the in-app downloader writes the model straight into `litert-lm-home/models/<alias>/`, same as
 `ModelManager` does on every platform (see CONTRIBUTING.md's "Model downloads").
 
 ## 4. The two permissions
@@ -191,10 +193,10 @@ graphics API Dawn compiles down to: **Direct3D 12 on Windows, Metal on macOS.** 
 `serve_gpu.py` picks this - it's decided entirely by which native library shipped in the
 `litert-lm-api` wheel for each platform.
 
-`DEFAULT_MANAGED_COMMAND` (`src/shared/types.ts`) is the same template on every platform -
-`"{venvPython}" "{wrapperPath}" serve --host 127.0.0.1 --port {port} --verbose` - substituting the
-darwin venv's own `bin/python` and the same `serve_gpu.py`. There is no separate macOS code path to
-opt into or out of.
+The engine is launched the same way on every platform (`Sidecar.spawnChild` in
+`src/main/backend/sidecar.ts`): the darwin venv's own `bin/python` running the same `serve_gpu.py`
+with `serve --host 127.0.0.1 --port 0 --verbose`. There is no separate macOS code path to opt into
+or out of.
 
 ### The evidence, and exactly what it does and doesn't prove
 
@@ -294,8 +296,10 @@ run) has published only a `macosx_12_0_arm64` wheel on PyPI in every release fro
 0.14.0 - no `x86_64`, no `universal2`. A universal or x64 build would install and launch fine on an
 Intel Mac (Electron itself doesn't care), then fail later, during first-run setup, when pip has no
 matching wheel to install - a worse, later, more confusing failure than not offering an Intel build
-at all. `minimumSystemVersion: '12.0'` matches that same wheel's floor; there's no point installing
-on an older macOS just to hit the identical pip failure.
+at all. `minimumSystemVersion: '14.0'` matches the strictest wheel first-run setup installs:
+`onnxruntime` 1.24.4 (pinned in `venvResolver.ts`) publishes only `macosx_14_0_arm64` wheels, a
+tighter floor than `litert-lm-api`'s `macosx_12_0_arm64`. There's no point installing on macOS 12
+or 13 just to hit the identical pip failure.
 
 Other `mac:` settings, from `electron-builder.yml`:
 
@@ -409,17 +413,14 @@ anything above on hardware you care about.
   there is no `--clearmodifiers`-equivalent flag for System Events the way `xdotool` has on Linux,
   so the 150ms paste-settle delay is doing more work on macOS than on the other two platforms to
   keep a still-held modifier key out of the synthesized keystroke.
-- **`portGuard.ts`'s macOS process lookups (`lsof`, `ps -ww -o command=`) are based on documented
-  BSD-userland output formats, not a captured real run.** If Blurt ever reports a port conflict it
-  can't identify the owner of on macOS, this is the first place to check.
 - **Signing, notarization, and every hardened-runtime entitlement decision** (see "Signing and
   notarization" above) follow Apple's and Electron's own documentation, not a real signed build.
 
 ## Summary checklist
 
-- [ ] `brew install python@3.12` (or any 3.10+ from Homebrew or python.org - never rely on
+- [ ] `brew install python@3.12` (or any 3.11+ from Homebrew or python.org - never rely on
       `/usr/bin/python3`)
-- [ ] `brew install node` and confirm `node --version` is >= 20.19.0 (or >= 22.12.0)
+- [ ] `brew install node` and confirm `node --version` is >= 22.12.0
 - [ ] `npm install && npm run dev` - first launch bootstraps its own venv under
       `~/Library/Application Support/Blurt/venv` automatically, the same as a packaged build
 - [ ] Grant Microphone access when prompted; grant Accessibility (System Settings > Privacy &

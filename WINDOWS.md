@@ -11,9 +11,11 @@ Everything below was verified against a real `litert-lm` 0.14.0 pip install. GPU
 specifically was verified against a real discrete NVIDIA GPU. See "GPU acceleration" below for the
 exact commands/log lines and measured tokens/s.
 
-## 1. Install Python 3.10+
+## 1. Install Python 3.11+
 
-`litert-lm` (the pip package) requires Python **3.10 or newer**. Install it with `winget`:
+Blurt's runtime requires Python **3.11 or newer**. The pinned `onnxruntime-directml` that runs the
+speech recogniser requires 3.11 (`litert-lm` on its own would accept 3.10), and first-run setup
+rejects an older interpreter up front. Install it with `winget`:
 
 ```powershell
 winget install -e --id Python.Python.3.12
@@ -27,8 +29,9 @@ python --version
 
 ## 2. Install Node.js
 
-Blurt needs **Node.js >= 20.19.0, or >= 22.12.0**. That's Vite's own `engines` requirement
-(`node_modules/vite/package.json` once installed), and it's a hard requirement, not a soft
+Blurt needs **Node.js >= 22.12.0**. That's the `engines` requirement of the `electron` package
+(`node_modules/electron/package.json` once installed). Vite's own floor is looser (20.19.0 or
+newer on the 20 line, or 22.12.0 and up), and it's a hard requirement too, not a soft
 recommendation: Vite's config loader calls the Node built-in `crypto.hash()`, which was added in
 Node 21.7.0 and backported to 20.12.0. Anything in the 20.12-20.18 or 21.0-21.6 ranges either lacks
 `crypto.hash()` entirely or fails Vite's own engines check, and `npm run dev` dies immediately with:
@@ -65,9 +68,10 @@ litert-lm --version
 `litert-lm serve` only serves models that have been **registered** via `litert-lm import`. A
 plain download or `.litertlm` file sitting on disk isn't enough on its own. Import gives the model
 a short **alias**, and that alias (not the HuggingFace repo name, not any internal app ID) is what
-goes in the `"model"` field of every request. Blurt's `ModelManager` does this automatically after
-every in-app download (`src/main/backend/modelManager.ts`), but if you're setting things up by hand
-or debugging, here's the equivalent manually:
+goes in the `"model"` field of every request. Import is only a copy to
+`$LITERT_LM_DIR/models/<alias>/model.litertlm`, so Blurt's `ModelManager`
+(`src/main/backend/modelManager.ts`) skips it and downloads straight to that path. If you're
+setting things up by hand or debugging, here's the equivalent manually:
 
 ```powershell
 # E2B - smallest, ~2.4 GiB, fastest, least capable
@@ -123,15 +127,15 @@ Both the Electron app and the `litert-lm serve` sidecar run as native Windows pr
 machine. There's no need to split them across hosts.
 
 Once the window opens, open **Settings**, pick a model, and hit Download if it isn't already
-"Installed" (the in-app downloader does the same HuggingFace download + `litert-lm import` as
-step 4; if you already imported by hand, use the in-app Download button anyway, since the app
-manages its own model file store under its own `userData/models/` directory and doesn't currently
-read models imported entirely outside it).
+"Installed" (the in-app downloader fetches the same HuggingFace file as step 4, straight into the
+app's own `userData/litert-lm-home/models/<alias>/model.litertlm`; if you already imported by hand,
+use the in-app Download button anyway, since the app doesn't read models imported entirely outside
+its own folder).
 
-The default sidecar command runs `resources/serve_gpu.py` through the venv Python that
-`npm run dev` bootstraps for a packaged build (see "GPU acceleration" below), on port `9379`,
-matching `litert-lm serve`'s own default. There's nothing to configure for GPU vs. CPU; it's
-decided automatically per machine.
+Blurt runs `resources/serve_gpu.py` through the venv Python that `npm run dev` bootstraps for a
+packaged build (see "GPU acceleration" below), on a free port the operating system picks at each
+start, so there is no port to configure or to collide with. There's nothing to configure for GPU
+vs. CPU either; it's decided automatically per machine.
 
 ## 6. GPU acceleration: how it works and what was measured
 
@@ -236,7 +240,7 @@ thin wrapper (see its own doc comment for the full mechanism) that monkeypatches
 GPU while the audio/vision adapters are left on their own (correctly CPU-constrained) default. This
 was verified end-to-end against a real `litert-lm serve` process spawned this way, hitting
 `/v1/chat/completions` and getting back a real completion with `MainExecutorSettings: backend: GPU`
-and the `Selected adapter: ... Direct3D 12` line in the log. The managed sidecar always points at
+and the `Selected adapter: ... Direct3D 12` line in the log. The sidecar always runs
 this wrapper; there is no separate CPU-only command to opt into.
 
 **Fallback if GPU init fails**: the wrapper catches a failed GPU engine-creation and retries the
@@ -274,10 +278,8 @@ under a minute:
 - **Status pill** (top of the app window): `Ready · GPU` once the sidecar's engine has actually
   confirmed it: not just "Ready" alone, and not `Ready · CPU` (that means it fell back).
 - **main.log** (Settings > "Open logs folder"): grep for `effective-backend=gpu`: the line looks
-  like `sidecar: effective-backend=gpu`. If you instead see `Port 9379 is already in use by another
-process (PID ...)`, some other process (commonly a stale sidecar left running from a previous app
-  session that didn't shut down cleanly; see `src/main/backend/portGuard.ts`) is squatting on the
-  port; the message names its PID so you can `taskkill /PID <pid> /F` it, then relaunch.
+  like `sidecar: effective-backend=gpu`. If the engine died instead, the line to look for is
+  `sidecar: exited code=...`, which carries the engine's last output.
 - **Task Manager** -> Performance -> GPU (or the GPU column on the Processes tab): a `python.exe`
   process should be visible with non-trivial VRAM usage (roughly 2-3 GiB for the E2B model) and its
   GPU-Util spikes while you're actively dictating/generating, not before, since the engine only
@@ -319,9 +321,15 @@ installer is not code-signed, so a fresh install triggers a Windows SmartScreen 
 README's Troubleshooting section for what to click through.
 
 You do not need a Windows machine of your own for this. `.github/workflows/build-windows.yml` runs
-the same two commands on a `windows-latest` runner and uploads the installer as a build artifact. It
-runs on every push to `main` (so a release commit produces its installer without anyone remembering
-to trigger it) and can be started by hand from the Actions tab.
+the same two commands on a `windows-latest` runner, after the same typecheck, lint and tests as CI, and uploads
+the installer (plus `latest.yml` and the blockmap) as a build artifact. It runs on every push to
+`main` (so a release commit produces its installer without anyone remembering to trigger it) and
+can be started by hand from the Actions tab.
+
+Pushing a `v*` tag turns the same workflow into a release: it first fails unless the tag equals
+`v` plus the `package.json` version, then, after packaging, attaches the installer, `latest.yml` and
+the blockmap to a **draft** GitHub release. Publishing that draft is what ships the update; see
+[CONTRIBUTING.md](CONTRIBUTING.md)'s "Cutting a release".
 
 That workflow also verifies the packaged output, because the ways this can go wrong are quiet rather
 than loud: it checks that the `win32-x64` `uiohook-napi.node` is present (push-to-talk silently fails
@@ -360,8 +368,8 @@ target does.
 
 ## Summary checklist
 
-- [ ] `winget install -e --id Python.Python.3.12` (or any 3.10+)
-- [ ] `winget install -e --id OpenJS.NodeJS.LTS` and confirm `node --version` is >= 20.19.0 (or >= 22.12.0)
+- [ ] `winget install -e --id Python.Python.3.12` (or any 3.11+)
+- [ ] `winget install -e --id OpenJS.NodeJS.LTS` and confirm `node --version` is >= 22.12.0
 - [ ] `pip install litert-lm`
 - [ ] `litert-lm import --from-huggingface-repo litert-community/gemma-4-E2B-it-litert-lm gemma-4-E2B-it.litertlm e2b` (or e4b/12b)
 - [ ] `npm install && npm run dev`, then in Settings pick a model and hit Download

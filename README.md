@@ -2,11 +2,13 @@
 
 Blurt is an offline dictation app for Windows. Hold a key or press record, speak, and get back
 clean text with filler words removed and punctuation and capitalization fixed, ready to paste
-anywhere. Everything runs on your own machine against a local Gemma model, so nothing you say
-leaves your computer.
+anywhere. Speech recognition (NVIDIA Parakeet) and text cleanup (a local Gemma model) both run on
+your own machine, so nothing you say leaves your computer.
 
 macOS support (Apple Silicon) is written and in the repository, but nothing has been run on a Mac
-yet and there is no macOS release. See [MACOS.md](MACOS.md) for the current state.
+yet and there is no supported macOS release yet. The `macos-preview-1` entry on the Releases page
+is an old 1.1.0 test build, not something to install. See [MACOS.md](MACOS.md) for the current
+state.
 
 ## Credit
 
@@ -21,26 +23,28 @@ endorsed by Google.
 
 ## Requirements
 
-Check these before downloading anything. The model download alone is a couple of gigabytes, so it
-is better to find a missing prerequisite first.
+Check these before downloading anything. The model and speech recogniser downloads together are
+several gigabytes, so it is better to find a missing prerequisite first.
 
-- **Windows 10 or 11, 64-bit, or macOS 12.0 (Monterey) or later on Apple Silicon.** Intel Macs are
+- **Windows 10 or 11, 64-bit, or macOS 14.0 (Sonoma) or later on Apple Silicon.** Intel Macs are
   not supported: the engine's Python dependency (`litert-lm-api`) only ships an Apple Silicon
-  build, so an Intel Mac cannot run the local model at all. **macOS support is implemented but has
-  not yet been run on real Apple Silicon hardware** - see [MACOS.md](MACOS.md) for exactly what
-  that means and what to watch for.
-- **Python 3.10 or newer, already installed and on `PATH`.** Blurt does not bundle Python.
+  build, so an Intel Mac cannot run the local model at all. macOS 14 is the floor because the
+  speech recogniser's ONNX Runtime package only publishes `macosx_14_0_arm64` wheels. **macOS
+  support is implemented but has not yet been run on real Apple Silicon hardware** - see
+  [MACOS.md](MACOS.md) for exactly what that means and what to watch for.
+- **Python 3.11 or newer, already installed and on `PATH`.** Blurt does not bundle Python.
   - On Windows, first launch looks for `py -3.12`, `py -3`, and then `python`. Get Python from
     [python.org](https://www.python.org/) and check "Add python.exe to PATH" during install.
   - On macOS, first launch looks for a Homebrew or python.org install, then a bare `python3`.
     Install one with `brew install python@3.12` or a python.org installer. macOS's built-in
     `/usr/bin/python3` does not count - see [MACOS.md](MACOS.md) for why.
-  - If no Python 3.10+ is found, Blurt shows an error instead of guessing.
-- **About 6 GB of free disk space** for the smallest model, and more for the larger ones. A model
-  costs roughly twice its download size on disk, because Blurt keeps both the file it downloaded
-  and the copy the model server registers, plus about a gigabyte of compiled shader cache. E2B
-  needs about 6 GB, E4B about 8 GB, and 12B about 13 GB. Blurt checks for space before it starts
-  downloading and tells you if there is not enough room.
+  - If no Python 3.11+ is found, Blurt shows an error instead of guessing.
+- **About 3.5 GB of free disk space** for the smallest model, and more for the larger ones. A model
+  costs its download size on disk plus about a gigabyte of compiled shader cache the engine builds
+  beside it. E2B needs about 3.4 GB, E4B about 4.4 GB, and 12B about 7.1 GB. Blurt checks for space
+  before it starts downloading and tells you if there is not enough room. Those figures cover the
+  Gemma model only; the speech recogniser (roughly 660 MB) and the Python runtime are on top, and
+  are not part of that check.
 - **A microphone.**
 
 A GPU is optional. On Windows, if your machine has a usable one, Blurt uses it automatically and
@@ -64,36 +68,47 @@ From 1.4.2 onward the Windows build keeps itself up to date. It checks this repo
 at startup and every six hours, downloads anything newer in the background, and installs it the
 next time you quit. Settings shows what it is doing, and offers a **Restart now** if you would
 rather not wait. Because each release ships a block map, a typical update transfers a few MB rather
-than the whole installer. Nothing is sent anywhere: the check is a plain read of this repo's public
-release feed, and the download is verified against the SHA-512 published alongside it. Your models
-and history live outside the install directory and are untouched by an update.
+than the whole installer. The check is a plain read of this repo's public release feed on GitHub,
+so GitHub sees an ordinary request, and Blurt sends it nothing about you or your dictation. The
+download is verified against the SHA-512 published alongside it. Your models and history live
+outside the install directory and are untouched by an update.
 
-**macOS** (Apple Silicon, macOS 12.0 or later) is implemented but there is no macOS release yet,
-and none of it has run on real hardware - see [MACOS.md](MACOS.md) for the honest current state,
-and for building and running Blurt from source on a Mac in the meantime. Once a build is published,
-install is the usual drag-to-Applications `.dmg`; without a paid Apple Developer ID signing it,
-Gatekeeper will block the first launch rather than offering a Windows-SmartScreen-style
-click-through, so MACOS.md also covers the workaround.
+**macOS** (Apple Silicon, macOS 14.0 or later) is implemented but there is no supported macOS
+release yet, and none of it has run on real hardware - see [MACOS.md](MACOS.md) for the honest
+current state, and for building and running Blurt from source on a Mac in the meantime. Once a
+build is published, install is the usual drag-to-Applications `.dmg`; without a paid Apple
+Developer ID signing it, Gatekeeper will block the first launch rather than offering a
+Windows-SmartScreen-style click-through, so MACOS.md also covers the workaround.
 
 First launch does some one-time setup, the same on both platforms.
 
 1. If Blurt cannot find a healthy Python virtual environment, it shows a short setup screen with a
-   step list and a live log while it creates one and installs the pinned `litert-lm` package into
-   it. That download is around 45 MB and usually takes well under a minute.
+   step list and a live log while it creates one and installs the pinned runtime packages into it
+   from PyPI: `litert-lm` (the language model engine), `onnxruntime-directml` on Windows or
+   `onnxruntime` on macOS, `onnx-asr`, and `numpy`, plus whatever pip pulls in as their
+   dependencies. The exact pins are `runtimePipSpecs` in `src/main/runtime/venvResolver.ts`.
 2. Once that finishes, open the **Settings** tab and download a model. The choices are Gemma 4
-   E2B, E4B, and 12B. E2B is the smallest and fastest and is a good place to start. This is a much
-   larger download from Hugging Face and is the step that takes real time, roughly 2.4 GB for E2B,
-   3.4 GB for E4B, and 6.1 GB for 12B. Each model's row shows what it will cost on disk and
-   whether your machine can run it.
+   E2B, E4B, and 12B. E2B is the smallest and fastest and is a good place to start. This is a
+   large download from Hugging Face and takes real time, roughly 2.4 GB for E2B, 3.4 GB for E4B,
+   and 6.1 GB for 12B. Each model's row shows what it will cost on disk and whether your machine
+   can run it.
+3. The first time the engine starts with a model installed, Blurt also downloads the speech
+   recogniser, NVIDIA Parakeet TDT 0.6B (int8 ONNX), from Hugging Face. That is roughly 660 MB, a
+   one-time download, and the status shows "Getting speech model…" with a percentage while it runs. Without it
+   there is no transcription, so dictation does not work until it has finished.
 
 Blurt is ready after that. Open **Dictate** and press record, or use push-to-talk from anywhere.
 
 ## Privacy
 
-- Speech recognition and text cleanup both run locally against the model you downloaded. Audio and
-  transcripts are never sent anywhere for inference.
-- The only network access Blurt makes is the one-time model download from Hugging Face described
-  above. If you install dependencies or run from source, npm and PyPI are also contacted.
+- Speech recognition and text cleanup both run locally, against the recogniser and the model you
+  downloaded. Audio and transcripts are never sent anywhere for inference.
+- Blurt contacts three places, and none of them is sent your audio, text, or history:
+  - **PyPI** (through `pip`), at first run, to install the runtime packages described above.
+  - **Hugging Face**, to download the Gemma model you choose and the speech recogniser.
+  - **GitHub Releases**, in the Windows build only, to check for updates at startup and every six
+    hours and to download one when it finds it.
+- If you run from source, npm is also contacted when you install dependencies.
 - Dictation history is stored locally on disk and is never uploaded.
 - There is no telemetry, no analytics, no crash reporting, and no account or sign-in.
 
@@ -129,7 +144,7 @@ Blurt is ready after that. Open **Dictate** and press record, or use push-to-tal
 
 ## Troubleshooting
 
-- **"No Python 3.10+ installation was found."** On Windows, install Python 3.10 or newer from
+- **"No Python 3.11+ installation was found."** On Windows, install Python 3.11 or newer from
   [python.org](https://www.python.org/) with "Add python.exe to PATH" checked, then relaunch
   Blurt. On macOS, install one with Homebrew (`brew install python@3.12`) or a python.org
   installer, then relaunch; macOS's built-in `/usr/bin/python3` is an Xcode Command Line Tools
@@ -144,12 +159,6 @@ Blurt is ready after that. Open **Dictate** and press record, or use push-to-tal
   that raises the permission prompt directly and re-arms push-to-talk as soon as it is granted.
   Rebuilding an unsigned copy of Blurt loses this permission every time, since macOS ties it to the
   app's code signature; see [MACOS.md](MACOS.md).
-- **"Port 9379 is already in use."** Blurt's local model server listens on port 9379 by default.
-  Something else is using it, often a sidecar left over from a session that did not shut down
-  cleanly. The error names the process ID so you can end it in Task Manager (Windows) or Activity
-  Monitor (macOS), or you can change the port in Settings under Advanced. Both a normal quit and a
-  hard crash shut this process down on their own, so you should only see this after something
-  unusual.
 - **Uninstalling.** Uninstall Blurt like any other Windows app through Settings > Apps or the
   Start Menu shortcut. It asks separately whether to also remove your saved data, which includes
   settings, history, and the downloaded model, and whether to remove the shared Python runtime it
