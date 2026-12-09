@@ -1,22 +1,10 @@
 import { BrowserWindow } from 'electron'
 import type { SetupStepDef } from './firstRunSetup'
+import { lockWebContents } from '../windowGuards'
 
-/**
- * The packaged app's first-run setup screen: a small, blocking window shown
- * only when no healthy runtime venv is found (see `venvResolver.ts` /
- * `firstRunSetup.ts`) - a step list (matching `SETUP_STEPS`) plus a live
- * scrolling log tail, and a hard-error state if no Python 3.10+ interpreter
- * can be found.
- *
- * Deliberately self-contained: the whole page is a single static HTML
- * string loaded via a `data:` URL (no separate .html file to ship/build,
- * no preload script, no IPC channel) - main process pushes updates
- * directly via `webContents.executeJavaScript`, since this window's entire
- * content and lifecycle is owned by main and never touches anything
- * user-supplied or remote. Kept deliberately lean (see project philosophy:
- * "lean UI") - this is a one-time bootstrap screen, not part of the app's
- * regular UI.
- */
+// First-run setup screen: a step list plus a log tail, shown when no healthy venv is found.
+// Self-contained on purpose (static HTML via a `data:` URL, no preload or IPC; main pushes
+// updates through `executeJavaScript`).
 
 function escapeHtml(s: string): string {
   return s
@@ -126,26 +114,24 @@ export class SetupWindow {
   constructor(steps: SetupStepDef[]) {
     this.window = new BrowserWindow({
       width: 560,
-      // Sized for the default (collapsed) view - title, subtitle and the
-      // three steps. The log used to be permanently expanded, which is what
-      // the old 480 accounted for; leaving it at 480 once the log moved
-      // behind a disclosure would have left a third of the window empty.
-      // Resizable so anyone who expands the log can enlarge it, and the
-      // error path grows the window itself (see showFatalError).
+      // Sized for the collapsed view (title, subtitle, three steps); the error path grows it.
       height: 300,
       resizable: true,
       autoHideMenuBar: true,
       backgroundColor: '#111318',
       title: 'Blurt - First-run setup',
-      webPreferences: { sandbox: false }
+      // No preload and nothing the page needs from Node: main drives it
+      // through executeJavaScript.
+      webPreferences: { sandbox: true }
     })
+    lockWebContents(this.window.webContents, 'setup', false)
     const html = renderHtml(steps)
     this.ready = this.window
       .loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`)
       .then(() => undefined)
   }
 
-  /** Fires when the user closes the window (only meaningful on the hard-error path - see main/index.ts, which quits the app in response). */
+  /** Fires when the user closes the window; only meaningful on the error path, where main/index.ts quits. */
   onClosed(callback: () => void): void {
     this.window.on('closed', callback)
   }
@@ -156,8 +142,7 @@ export class SetupWindow {
     try {
       await this.window.webContents.executeJavaScript(script)
     } catch {
-      // Best-effort UI update only - never let a setup-screen render glitch
-      // take down the actual setup work it's reporting on.
+      // Best-effort: a render glitch must not take down the setup it reports on.
     }
   }
 
@@ -169,12 +154,7 @@ export class SetupWindow {
     return this.run(`window.__appendLog(${JSON.stringify(line)})`)
   }
 
-  /**
-   * Setup failed. `__showFatalError` force-opens the log disclosure, because
-   * at this point the log is the only thing that explains what went wrong -
-   * so grow the window to fit it first. Without this the user would have to
-   * scroll or resize to read the reason their install died.
-   */
+  /** Setup failed: the log is the only explanation, so grow the window to fit it (the page force-opens it). */
   showFatalError(message: string): Promise<void> {
     if (!this.window.isDestroyed()) {
       this.window.setContentSize(560, 560)

@@ -66,6 +66,34 @@ describe('ThrottledTextEmitter', () => {
     expect(emit).toHaveBeenCalledTimes(2)
   })
 
+  it('cancel drops a pending trailing emit without delivering it', () => {
+    const emit = vi.fn()
+    const throttled = new ThrottledTextEmitter({ intervalMs: 100, emit })
+
+    throttled.push('a') // leading emit
+    throttled.push('ab') // schedules a trailing emit for t=100
+
+    throttled.cancel()
+    vi.advanceTimersByTime(200)
+
+    expect(emit).toHaveBeenCalledTimes(1)
+  })
+
+  it('cancel with nothing pending is a no-op, and later pushes still work', () => {
+    const emit = vi.fn()
+    const throttled = new ThrottledTextEmitter({ intervalMs: 100, emit })
+
+    throttled.cancel()
+    throttled.push('a')
+
+    expect(emit).toHaveBeenCalledTimes(1)
+    throttled.push('ab')
+    throttled.cancel()
+    vi.advanceTimersByTime(150)
+    throttled.push('abc')
+    expect(emit).toHaveBeenLastCalledWith('abc')
+  })
+
   it('flush with no argument re-emits the last pushed value', () => {
     const emit = vi.fn()
     const throttled = new ThrottledTextEmitter({ intervalMs: 100, emit })

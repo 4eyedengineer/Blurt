@@ -1,10 +1,8 @@
 import { contextBridge, ipcRenderer } from 'electron'
-import { electronAPI } from '@electron-toolkit/preload'
 import { IPC } from '../shared/ipc-channels'
 import type {
   BackendError,
   BackendStatus,
-  StartSessionOptions,
   TransformMode,
   AudioChunkPayload
 } from '../shared/backend'
@@ -20,13 +18,22 @@ import type { HardwareProbeResult } from '../shared/hardware'
 import type { UpdateStatus } from '../shared/updater'
 
 /**
- * The renderer-facing API surface. Renderer code never touches Electron or
- * Node primitives directly - everything goes through here, and every
- * method just forwards to a typed IPC channel handled in src/main/ipc/*.ts.
+ * Subscribes `listener` to a main -> renderer channel, passing it the event's
+ * arguments without the IPC event itself. Returns the unsubscribe function.
  */
+function subscribe<Args extends unknown[]>(
+  channel: string,
+  listener: (...args: Args) => void
+): () => void {
+  const handler = (_event: Electron.IpcRendererEvent, ...args: unknown[]): void =>
+    listener(...(args as Args))
+  ipcRenderer.on(channel, handler)
+  return () => ipcRenderer.removeListener(channel, handler)
+}
+
+/** The renderer-facing API: every method forwards to a typed IPC channel handled in src/main/ipc. */
 const dictationApi = {
-  startSession: (opts?: StartSessionOptions): Promise<string> =>
-    ipcRenderer.invoke(IPC.backend.startSession, opts),
+  startSession: (): Promise<string> => ipcRenderer.invoke(IPC.backend.startSession),
 
   pushAudio: (sessionId: string, payload: AudioChunkPayload): void => {
     ipcRenderer.send(IPC.backend.pushAudio, sessionId, payload)
@@ -44,38 +51,19 @@ const dictationApi = {
   voiceEdit: (text: string, command: string, operationId?: string): Promise<string> =>
     ipcRenderer.invoke(IPC.backend.voiceEdit, text, command, operationId),
 
-  onPartialTranscript: (listener: (sessionId: string, text: string) => void): (() => void) => {
-    const handler = (_event: Electron.IpcRendererEvent, sessionId: string, text: string): void =>
-      listener(sessionId, text)
-    ipcRenderer.on(IPC.backend.partialTranscript, handler)
-    return () => ipcRenderer.removeListener(IPC.backend.partialTranscript, handler)
-  },
+  onPartialTranscript: (listener: (sessionId: string, text: string) => void): (() => void) =>
+    subscribe(IPC.backend.partialTranscript, listener),
 
-  onTextStreamProgress: (listener: (operationId: string, text: string) => void): (() => void) => {
-    const handler = (_event: Electron.IpcRendererEvent, operationId: string, text: string): void =>
-      listener(operationId, text)
-    ipcRenderer.on(IPC.backend.textStreamProgress, handler)
-    return () => ipcRenderer.removeListener(IPC.backend.textStreamProgress, handler)
-  },
+  onTextStreamProgress: (listener: (operationId: string, text: string) => void): (() => void) =>
+    subscribe(IPC.backend.textStreamProgress, listener),
 
-  onSessionError: (listener: (sessionId: string, error: BackendError) => void): (() => void) => {
-    const handler = (
-      _event: Electron.IpcRendererEvent,
-      sessionId: string,
-      error: BackendError
-    ): void => listener(sessionId, error)
-    ipcRenderer.on(IPC.backend.sessionError, handler)
-    return () => ipcRenderer.removeListener(IPC.backend.sessionError, handler)
-  },
+  onSessionError: (listener: (sessionId: string, error: BackendError) => void): (() => void) =>
+    subscribe(IPC.backend.sessionError, listener),
 
   getStatus: (): Promise<BackendStatus> => ipcRenderer.invoke(IPC.backend.getStatus),
 
-  onStatusChanged: (listener: (status: BackendStatus) => void): (() => void) => {
-    const handler = (_event: Electron.IpcRendererEvent, status: BackendStatus): void =>
-      listener(status)
-    ipcRenderer.on(IPC.backend.statusChanged, handler)
-    return () => ipcRenderer.removeListener(IPC.backend.statusChanged, handler)
-  }
+  onStatusChanged: (listener: (status: BackendStatus) => void): (() => void) =>
+    subscribe(IPC.backend.statusChanged, listener)
 }
 
 const historyApi = {
@@ -83,32 +71,20 @@ const historyApi = {
   search: (query: string) => ipcRenderer.invoke(IPC.history.search, query),
   save: (entry: NewDictationEntry & { id?: string }) => ipcRenderer.invoke(IPC.history.save, entry),
   remove: (id: string) => ipcRenderer.invoke(IPC.history.remove, id),
-  get: (id: string) => ipcRenderer.invoke(IPC.history.get, id),
-  onChanged: (listener: () => void): (() => void) => {
-    const handler = (): void => listener()
-    ipcRenderer.on(IPC.history.changed, handler)
-    return () => ipcRenderer.removeListener(IPC.history.changed, handler)
-  }
+  onChanged: (listener: () => void): (() => void) => subscribe(IPC.history.changed, listener)
 }
 
 const settingsApi = {
   get: (): Promise<Settings> => ipcRenderer.invoke(IPC.settings.get),
   update: (patch: Partial<Settings>): Promise<Settings> =>
     ipcRenderer.invoke(IPC.settings.update, patch),
-  addVocabularyWord: (word: string): Promise<Settings> =>
-    ipcRenderer.invoke(IPC.settings.addVocabularyWord, word),
-  removeVocabularyWord: (word: string): Promise<Settings> =>
-    ipcRenderer.invoke(IPC.settings.removeVocabularyWord, word),
   updateHotkey: (accelerator: string): Promise<{ ok: boolean }> =>
     ipcRenderer.invoke(IPC.settings.updateHotkey, accelerator)
 }
 
 const hotkeyApi = {
-  onToggleRecording: (listener: () => void): (() => void) => {
-    const handler = (): void => listener()
-    ipcRenderer.on(IPC.hotkey.toggleRecording, handler)
-    return () => ipcRenderer.removeListener(IPC.hotkey.toggleRecording, handler)
-  }
+  onToggleRecording: (listener: () => void): (() => void) =>
+    subscribe(IPC.hotkey.toggleRecording, listener)
 }
 
 const modelsApi = {
@@ -119,82 +95,45 @@ const modelsApi = {
     ipcRenderer.invoke(IPC.models.cancelDownload, modelId),
   remove: (modelId: ModelId): Promise<void> => ipcRenderer.invoke(IPC.models.remove, modelId),
   getHardware: (): Promise<HardwareProbeResult> => ipcRenderer.invoke(IPC.models.hardware),
-  onProgress: (listener: (progress: ModelDownloadProgress) => void): (() => void) => {
-    const handler = (_event: Electron.IpcRendererEvent, progress: ModelDownloadProgress): void =>
-      listener(progress)
-    ipcRenderer.on(IPC.models.progress, handler)
-    return () => ipcRenderer.removeListener(IPC.models.progress, handler)
-  }
+  onProgress: (listener: (progress: ModelDownloadProgress) => void): (() => void) =>
+    subscribe(IPC.models.progress, listener)
 }
 
 const pushToTalkApi = {
   getStatus: (): Promise<PushToTalkStatus> => ipcRenderer.invoke(IPC.pushToTalk.getStatus),
-  /**
-   * macOS only in effect: raises the Accessibility system prompt, re-checks,
-   * and returns the updated status - see src/main/ipc/pushToTalkIpc.ts. A
-   * no-op prompt (fresh status is still returned) on every other platform.
-   */
+  /** macOS only in effect: raises the Accessibility prompt, re-checks and returns the status. */
   requestAccessibility: (): Promise<PushToTalkStatus> =>
     ipcRenderer.invoke(IPC.pushToTalk.requestAccessibility)
 }
 
 const updateApi = {
   getStatus: (): Promise<UpdateStatus> => ipcRenderer.invoke(IPC.update.getStatus),
-  onStatusChanged: (listener: (status: UpdateStatus) => void): (() => void) => {
-    const handler = (_event: Electron.IpcRendererEvent, status: UpdateStatus): void =>
-      listener(status)
-    ipcRenderer.on(IPC.update.statusChanged, handler)
-    return () => ipcRenderer.removeListener(IPC.update.statusChanged, handler)
-  },
+  onStatusChanged: (listener: (status: UpdateStatus) => void): (() => void) =>
+    subscribe(IPC.update.statusChanged, listener),
   /** Quits and installs a downloaded update. Resolves false if there was nothing ready to install. */
   restartToInstall: (): Promise<boolean> => ipcRenderer.invoke(IPC.update.restartToInstall)
 }
 
 const logApi = {
-  /** Reports a renderer-side failure (e.g. audio capture) into main.log - see src/main/log.ts. */
+  /** Reports a renderer-side failure (e.g. audio capture) into main.log. */
   rendererError: (line: string): void => {
     ipcRenderer.send(IPC.log.rendererError, line)
   },
-  /** Notable-but-not-failing renderer facts (e.g. which capture device was opened) into main.log. */
+  /** Notable non-failure renderer facts into main.log. */
   rendererInfo: (line: string): void => {
     ipcRenderer.send(IPC.log.rendererInfo, line)
   },
   openFolder: (): Promise<void> => ipcRenderer.invoke(IPC.log.openFolder)
 }
 
-/**
- * Bridge used only by the overlay window's renderer (src/renderer/src/overlay/*)
- * to receive start/stop/cancel/reset commands from OverlayController and to
- * report its cleaned-text result back for clipboard/paste handling - see
- * src/main/overlayController.ts.
- */
+/** Bridge for the overlay window's renderer only: commands from OverlayController, and its result back. */
 const overlayApi = {
-  onPttStart: (listener: () => void): (() => void) => {
-    const handler = (): void => listener()
-    ipcRenderer.on(IPC.overlay.pttStart, handler)
-    return () => ipcRenderer.removeListener(IPC.overlay.pttStart, handler)
-  },
-  onPttStop: (listener: () => void): (() => void) => {
-    const handler = (): void => listener()
-    ipcRenderer.on(IPC.overlay.pttStop, handler)
-    return () => ipcRenderer.removeListener(IPC.overlay.pttStop, handler)
-  },
-  onPttCancel: (listener: () => void): (() => void) => {
-    const handler = (): void => listener()
-    ipcRenderer.on(IPC.overlay.pttCancel, handler)
-    return () => ipcRenderer.removeListener(IPC.overlay.pttCancel, handler)
-  },
-  onReset: (listener: () => void): (() => void) => {
-    const handler = (): void => listener()
-    ipcRenderer.on(IPC.overlay.reset, handler)
-    return () => ipcRenderer.removeListener(IPC.overlay.reset, handler)
-  },
-  onPasteStatus: (listener: (status: PasteOutcome) => void): (() => void) => {
-    const handler = (_event: Electron.IpcRendererEvent, status: PasteOutcome): void =>
-      listener(status)
-    ipcRenderer.on(IPC.overlay.pasteStatus, handler)
-    return () => ipcRenderer.removeListener(IPC.overlay.pasteStatus, handler)
-  },
+  onPttStart: (listener: () => void): (() => void) => subscribe(IPC.overlay.pttStart, listener),
+  onPttStop: (listener: () => void): (() => void) => subscribe(IPC.overlay.pttStop, listener),
+  onPttCancel: (listener: () => void): (() => void) => subscribe(IPC.overlay.pttCancel, listener),
+  onReset: (listener: () => void): (() => void) => subscribe(IPC.overlay.reset, listener),
+  onPasteStatus: (listener: (status: PasteOutcome) => void): (() => void) =>
+    subscribe(IPC.overlay.pasteStatus, listener),
   sendResult: (payload: {
     rawTranscript: string
     cleanedText: string
@@ -219,16 +158,24 @@ const api = {
 
 export type Api = typeof api
 
+/**
+ * The only thing read off `window.electron`. Deliberately not the raw `ipcRenderer` wrapper
+ * (the template's `electronAPI`), which would expose every channel main listens on.
+ */
+const electronInfo = { process: { platform: process.platform } }
+
+export type ElectronInfo = typeof electronInfo
+
 if (process.contextIsolated) {
   try {
-    contextBridge.exposeInMainWorld('electron', electronAPI)
+    contextBridge.exposeInMainWorld('electron', electronInfo)
     contextBridge.exposeInMainWorld('api', api)
   } catch (error) {
     console.error(error)
   }
 } else {
   // @ts-ignore (define in dts)
-  window.electron = electronAPI
+  window.electron = electronInfo
   // @ts-ignore (define in dts)
   window.api = api
 }

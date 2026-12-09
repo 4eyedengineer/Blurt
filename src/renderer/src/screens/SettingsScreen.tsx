@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from 'react'
-import type { ModelId, PushToTalkStatus, SidecarMode } from '@shared/types'
-import { DEFAULT_MANAGED_COMMAND, PTT_KEY_OPTIONS, pttKeyLabel } from '@shared/types'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import type { ModelId, PushToTalkStatus } from '@shared/types'
+import { PTT_KEY_OPTIONS, pttKeyLabel } from '@shared/types'
 import type { ModelCatalogEntry, ModelDownloadState } from '@shared/models'
 import { MODEL_CATALOG } from '@shared/models'
 import type { HardwareProbeResult } from '@shared/hardware'
@@ -18,26 +18,14 @@ import { Toggle } from '../components/Toggle'
 import { formatBytes } from '../lib/format'
 import './SettingsScreen.css'
 
-/**
- * The one thing the model catalog does not carry: which model to pick, as
- * opposed to what each one is. That is UI guidance rather than a fact about
- * the model, so it lives here and the names themselves come from
- * `MODEL_CATALOG`.
- *
- * This screen used to hand-write the whole option list, labels included,
- * which meant two sources of truth that nothing kept in agreement. Typing
- * this as a total `Record<ModelId, string>` puts the link back: rows are
- * generated from the catalog, so adding a model there makes it appear in
- * Settings, and omitting its tagline is a compile error rather than a row
- * that silently renders without one.
- */
+/** Which model to pick (UI guidance; names come from `MODEL_CATALOG`). A total Record, so a catalog model without a tagline is a compile error. */
 const MODEL_TAGLINES: Record<ModelId, string> = {
   'gemma-4-e2b': 'fastest',
   'gemma-4-e4b': 'balanced',
   'gemma-4-12b': 'best quality and slowest'
 }
 
-type HotkeyStatus = 'idle' | 'saved' | 'error'
+type HotkeyStatus = 'idle' | 'saved' | 'error' | 'unsaved'
 
 function modelStateLabel(state: ModelDownloadState): string {
   switch (state) {
@@ -47,8 +35,6 @@ function modelStateLabel(state: ModelDownloadState): string {
       return 'Looking up download…'
     case 'downloading':
       return 'Downloading…'
-    case 'importing':
-      return 'Registering…'
     case 'done':
       return 'Installed'
     case 'error':
@@ -82,14 +68,10 @@ function ModelRow({
     progress?.totalBytes && progress.totalBytes > 0
       ? Math.min(100, Math.round((progress.receivedBytes / progress.totalBytes) * 100))
       : null
-  // Real disk cost once installed is ~2x the download plus caches (see
-  // modelRequirements.ts) - not just the download size, which is all the UI
-  // used to show.
+  // Real disk cost is the download plus the engine's caches (see modelRequirements.ts).
   const totalDiskNeeded = requiredDiskBytes(entry.approxSizeBytes)
-  // hardware === null means "still probing" (the GPU probe alone can take a
-  // few seconds on Windows) - show nothing blocker/note-wise until it
-  // resolves rather than flashing a false all-clear.
-  const requirements = hardware ? checkModelRequirements(entry, hardware) : null
+  // hardware === null means "still probing" (can take seconds on Windows): show nothing rather than a false all-clear.
+  const requirements = hardware ? checkModelRequirements(entry, hardware, { installed }) : null
   const blocked = !installed && !busy && (requirements?.blockers.length ?? 0) > 0
 
   return (
@@ -101,7 +83,10 @@ function ModelRow({
             {entry.label}, {MODEL_TAGLINES[entry.id]}
           </span>
           <span className="settings-screen__radio-desc">
-            {modelStateLabel(progress?.state ?? 'idle')} · ~{formatBytes(totalDiskNeeded)} on disk
+            {progress?.state === 'error' && installed
+              ? 'Installed'
+              : modelStateLabel(progress?.state ?? 'idle')}{' '}
+            · ~{formatBytes(totalDiskNeeded)} on disk
             {busy && pct !== null ? ` · ${pct}%` : ''}
           </span>
           {busy && (
@@ -110,7 +95,10 @@ function ModelRow({
             </div>
           )}
           {progress?.state === 'error' && progress.error && (
-            <span className="settings-screen__status settings-screen__status--error">
+            <span
+              className="settings-screen__status settings-screen__status--error"
+              title={progress.detail}
+            >
               {progress.error}
             </span>
           )}
@@ -168,16 +156,8 @@ function ModelRow({
 }
 
 /**
- * One labelled on/off row - the shape every toggle in Settings uses.
- *
- * The wrapping <label> is deliberate and load-bearing: <button> is a
- * labelable element, so wrapping it means clicking the row's text activates
- * the toggle, not just the switch itself. Swapping this for a <div> would
- * silently shrink the hit target to the switch.
- *
- * `label` is passed to Toggle as well so the switch keeps an accessible name
- * of its own, rather than depending on how a given screen reader resolves a
- * wrapping label.
+ * One labelled on/off row. The wrapping <label> is load-bearing: <button> is labelable, so clicking the row's text toggles
+ * it (a <div> would shrink the hit target to the switch). `label` also goes to Toggle so the switch has its own accessible name.
  */
 function SettingRow({
   label,
@@ -196,122 +176,13 @@ function SettingRow({
   )
 }
 
-/**
- * Engine plumbing: which sidecar to talk to, and how to reach it. Lives
- * in its own component both to keep SettingsScreen readable and because
- * it is the one section a normal user never needs to open - it renders
- * last, collapsed, after every everyday setting.
- */
-function AdvancedSection(): React.JSX.Element {
-  const { settings, update } = useSettings()
-  return (
-    <details className="settings-screen__group settings-screen__advanced">
-      <summary>Advanced</summary>
-
-      <div className="settings-screen__radio-group">
-        {(['managed', 'external'] as SidecarMode[]).map((mode) => (
-          <label key={mode} className="settings-screen__radio">
-            <input
-              type="radio"
-              name="sidecar-mode"
-              checked={settings.sidecar.mode === mode}
-              onChange={() => void update({ sidecar: { ...settings.sidecar, mode } })}
-            />
-            <div>
-              <span className="settings-screen__radio-title">
-                {mode === 'managed' ? 'Managed (app spawns it)' : 'External (already running)'}
-              </span>
-            </div>
-          </label>
-        ))}
-      </div>
-
-      {settings.sidecar.mode === 'managed' ? (
-        <>
-          <label className="settings-screen__field-label" htmlFor="sidecar-command">
-            Command template
-          </label>
-          <div className="settings-screen__inline-input">
-            <input
-              id="sidecar-command"
-              type="text"
-              value={settings.sidecar.managedCommand}
-              onChange={(e) =>
-                void update({
-                  sidecar: { ...settings.sidecar, managedCommand: e.target.value }
-                })
-              }
-            />
-            {/* Escape hatch for a stale/hand-edited command pointing at a
-                path that no longer exists (e.g. after a rename/upgrade
-                moved the venv) - see sidecar.ts's isMissingManagedBinary. */}
-            <button
-              type="button"
-              onClick={() =>
-                void update({
-                  sidecar: { ...settings.sidecar, managedCommand: DEFAULT_MANAGED_COMMAND }
-                })
-              }
-            >
-              Reset to default
-            </button>
-          </div>
-          <label className="settings-screen__field-label" htmlFor="sidecar-port">
-            Port
-          </label>
-          <div className="settings-screen__inline-input">
-            <input
-              id="sidecar-port"
-              type="number"
-              min={1}
-              max={65535}
-              value={settings.sidecar.port}
-              onChange={(e) =>
-                void update({
-                  sidecar: { ...settings.sidecar, port: Number(e.target.value) || 9379 }
-                })
-              }
-            />
-          </div>
-        </>
-      ) : (
-        <>
-          <label className="settings-screen__field-label" htmlFor="sidecar-url">
-            Server URL
-          </label>
-          <div className="settings-screen__inline-input">
-            <input
-              id="sidecar-url"
-              type="text"
-              placeholder="http://127.0.0.1:9379"
-              value={settings.sidecar.externalUrl}
-              onChange={(e) =>
-                void update({
-                  sidecar: { ...settings.sidecar, externalUrl: e.target.value }
-                })
-              }
-            />
-          </div>
-        </>
-      )}
-
-      <button
-        type="button"
-        className="settings-screen__logs-link"
-        onClick={() => void window.api.log.openFolder()}
-      >
-        Open logs folder
-      </button>
-    </details>
-  )
-}
-
 export function SettingsScreen({
   dictationPhase
 }: {
   dictationPhase: DictationPhase
 }): React.JSX.Element {
-  const { settings, update, addVocabularyWord, removeVocabularyWord, updateHotkey } = useSettings()
+  const { settings, saveError, update, addVocabularyWord, removeVocabularyWord, updateHotkey } =
+    useSettings()
   const updateStatus = useUpdateStatus()
   const models = useModelManager()
   const backendStatus = useBackendStatus()
@@ -321,12 +192,7 @@ export function SettingsScreen({
   const [vocabWanted, setVocabWanted] = useState('')
   /** Other spellings history has for the word just corrected - offered as a one-click follow-up, never applied on its own. */
   const [vocabAlso, setVocabAlso] = useState<{ wanted: string; words: string[] } | null>(null)
-  /**
-   * Raw transcripts from history, read once when Settings opens.
-   *
-   * Raw and not cleaned: cleanup capitalizes and reflows, and the word that
-   * has to be matched is exactly the one the recogniser emitted.
-   */
+  /** Raw transcripts from history, read once on open. Raw, not cleaned: cleanup reflows, and matching needs the recogniser's exact word. */
   const [historyRaws, setHistoryRaws] = useState<string[]>([])
 
   useEffect(() => {
@@ -336,19 +202,18 @@ export function SettingsScreen({
       .then((entries) => {
         if (!cancelled) setHistoryRaws(entries.map((e) => e.rawTranscript).filter(Boolean))
       })
-      // Suggestions are a convenience; losing them must not break the screen,
-      // and both fields still accept anything typed by hand.
+      // Suggestions are a convenience; losing them must not break the screen (both fields still take typed input).
       .catch(() => undefined)
     return () => {
       cancelled = true
     }
   }, [])
+  // Tokenising all of history is not cheap: do it when history loads, not on every keystroke.
+  const wordSuggestions = useMemo(() => historyWordSuggestions(historyRaws), [historyRaws])
   const [hotkeyInput, setHotkeyInput] = useState(settings.hotkey)
   const [hotkeyStatus, setHotkeyStatus] = useState<HotkeyStatus>('idle')
   const [pttStatus, setPttStatus] = useState<PushToTalkStatus | null>(null)
-  // Synchronous and always available (unlike pttStatus, which is loaded
-  // asynchronously and is null on first render) - used for platform-specific
-  // copy that must already be correct on the very first paint.
+  // Synchronous, unlike pttStatus (async, null on first render), so platform-specific copy is right on the first paint.
   const platform = window.electron.process.platform
 
   useEffect(() => {
@@ -361,9 +226,8 @@ export function SettingsScreen({
     }
   }, [])
 
-  // Keep the hotkey field in sync with settings loaded/changed elsewhere,
-  // without a setState-in-effect: adjust during render (React's recommended
-  // pattern for "reset state when a prop changes"), tracked via this ref.
+  // Sync the hotkey field with settings changed elsewhere by adjusting during render (React's pattern for resetting state
+  // on a prop change), not setState-in-effect.
   const [syncedHotkey, setSyncedHotkey] = useState(settings.hotkey)
   if (settings.hotkey !== syncedHotkey) {
     setSyncedHotkey(settings.hotkey)
@@ -371,19 +235,8 @@ export function SettingsScreen({
   }
 
   /**
-   * Adds one correction: what Blurt writes, and what it should write instead.
-   *
-   * Two labelled fields rather than one, because a single box could not say
-   * which word it wanted. It first asked for a `heard -> wanted` syntax, which
-   * made the user responsible for predicting a recogniser and failed on the
-   * first real attempt ("Quin" typed, "quinn" produced). It then asked for
-   * just the correct word and inferred the rest from history, which worked but
-   * left the box itself ambiguous - the honest question "what do I type?" has
-   * no answer when the label is "Add a word".
-   *
-   * Neither field is a guess now. The left one is a word the user has read in
-   * their own transcript, autocompleted from history so it can be picked
-   * rather than spelled.
+   * Adds one correction: what Blurt writes, and what it should write instead. Two labelled fields because one box
+   * could not say which word it wanted; the left is a word the user read in their own transcript, autocompleted from history.
    */
   const addCorrection = async (): Promise<void> => {
     const heard = vocabHeard.trim()
@@ -391,15 +244,13 @@ export function SettingsScreen({
     const entry = formatCorrection(heard, wanted)
     if (!entry) return
 
-    await addVocabularyWord(entry)
+    // Left as typed when the save fails, so it can be tried again.
+    if (!(await addVocabularyWord(entry))) return
     setVocabHeard('')
     setVocabWanted('')
 
-    // Offered, never applied. Anchoring on a word the user has just confirmed
-    // is wrong makes the search far safer than running it from the correct
-    // spelling did - that direction proposed rewriting every "proceed" in
-    // support of "Parakeet" - but a suggestion the user can decline is still
-    // the right shape for a fuzzy match.
+    // Offered, never applied. Searching from the confirmed-wrong word is far safer than from the correct spelling
+    // (which proposed rewriting every "proceed" for "Parakeet"), but it is still a fuzzy match the user can decline.
     const others = findMisrecognitions(heard, historyRaws).filter(
       (word) => word !== wanted.toLowerCase()
     )
@@ -409,15 +260,12 @@ export function SettingsScreen({
   const acceptAlso = async (): Promise<void> => {
     if (!vocabAlso) return
     for (const heard of vocabAlso.words) {
-      await addVocabularyWord(formatCorrection(heard, vocabAlso.wanted))
+      if (!(await addVocabularyWord(formatCorrection(heard, vocabAlso.wanted)))) return
     }
     setVocabAlso(null)
   }
 
-  // Tracked and cleared rather than fired and forgotten: pressing Save twice
-  // inside the window left two timers running, and the first one to fire
-  // cleared the status belonging to the second - so the reply to the save
-  // that mattered vanished early, or never appeared at all.
+  // Cleared on re-arm: two Saves inside the window left two timers, and the first cleared the second's status early.
   const hotkeyStatusTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   useEffect(
     () => () => {
@@ -428,7 +276,7 @@ export function SettingsScreen({
 
   const saveHotkey = async (): Promise<void> => {
     const result = await updateHotkey(hotkeyInput.trim())
-    setHotkeyStatus(result.ok ? 'saved' : 'error')
+    setHotkeyStatus(result.ok ? 'saved' : result.saveFailed ? 'unsaved' : 'error')
     if (hotkeyStatusTimerRef.current) clearTimeout(hotkeyStatusTimerRef.current)
     hotkeyStatusTimerRef.current = setTimeout(() => {
       setHotkeyStatus('idle')
@@ -436,13 +284,7 @@ export function SettingsScreen({
     }, 2500)
   }
 
-  /**
-   * Raises the macOS Accessibility system prompt and re-arms push-to-talk
-   * if the user grants it - see window.api.pushToTalk.requestAccessibility
-   * and PushToTalkController.recheckAccessibility. Refreshes the whole
-   * status object (not just the one field) since granting the permission
-   * can also start the hook in the same round trip.
-   */
+  /** Raises the macOS Accessibility prompt and re-arms push-to-talk if granted. Refreshes the whole status: granting can also start the hook. */
   const requestAccessibility = async (): Promise<void> => {
     const status = await window.api.pushToTalk.requestAccessibility()
     setPttStatus(status)
@@ -452,19 +294,22 @@ export function SettingsScreen({
     <section className="settings-screen">
       <h1>Settings</h1>
 
+      {/* Pinned: this screen scrolls, and the save that failed may be far from the top. */}
+      {saveError && (
+        <p
+          className="settings-screen__status settings-screen__status--error settings-screen__save-error"
+          role="alert"
+        >
+          {saveError}
+        </p>
+      )}
+
       <div className="settings-screen__group">
         <h2>Model</h2>
-        {/*
-          First run. Setup finishes, the app opens, and nothing has told the
-          user that a model download is still required - they are left to
-          infer it from a backend error and find their own way here. Blurt
-          cannot transcribe a word until this is done, so it is worth saying
-          plainly, once, and only while it is actually true.
-        */}
+        {/* First run: nothing else says a model download is required, and Blurt can't transcribe until it's done. */}
         {models.installed.length === 0 && (
           <p className="settings-screen__hint settings-screen__hint--callout">
-            Blurt needs a model before it can transcribe anything. Pick one below and press
-            Download. E2B is the smallest and fastest, and a good place to start.
+            Download a model to start dictating.
           </p>
         )}
         <div className="settings-screen__radio-group">
@@ -481,37 +326,17 @@ export function SettingsScreen({
         </div>
       </div>
 
-      {/*
-        Read-only on purpose: there is nothing to choose (see Accelerator in
-        shared/types.ts). This shows only what the running engine reported,
-        and shows nothing at all while it isn't running - never a guess from
-        a setting.
-      */}
+      {/* Read-only: nothing to choose (see Accelerator in shared/types.ts). Shows only what the running engine reported, never a guess from a setting. */}
       {backendStatus.effectiveAccelerator && (
         <div className="settings-screen__group">
-          {/*
-            Plain markup, not a toggle-row: there is no control here to
-            label. This used to be a <label> wrapping nothing, with a <p>
-            nested inside a <span> - which is invalid (a <span> holds
-            phrasing content, a <p> is flow content).
-          */}
+          {/* Plain markup, not a toggle-row: no control to label (and a <p> inside a <span> is invalid). */}
           <div className="settings-screen__engine">
             <strong>
               Running on {backendStatus.effectiveAccelerator === 'gpu' ? 'GPU' : 'CPU'}
             </strong>
-            {/*
-              Says what was observed, not why. "No usable GPU on this
-              machine" was a stronger claim than anything here can support:
-              a CPU result also happens when a GPU sidecar starts and then
-              dies, and Sidecar retries once with LITERT_LM_SERVE_BACKEND=cpu
-              (see canRetryGpuFallbackOnCpu). On a machine with a perfectly
-              good GPU that failed once, the old wording told the user their
-              hardware was the problem.
-            */}
+            {/* Says what is true, not why: a CPU result also follows a GPU sidecar dying (see canRetryGpuFallbackOnCpu), and the fallback lasts until a restart. */}
             {backendStatus.effectiveAccelerator === 'cpu' && (
-              <p className="settings-screen__hint">
-                The GPU was not used for this session. Restarting Blurt will try it again.
-              </p>
+              <p className="settings-screen__hint">Restart Blurt to try the GPU again.</p>
             )}
           </div>
         </div>
@@ -530,10 +355,7 @@ export function SettingsScreen({
               {device.label}
             </option>
           ))}
-          {/* A pinned microphone that is not plugged in right now has no
-              entry to match, and a select with no matching option renders
-              blank - which reads as "nothing chosen" rather than "your
-              choice is unavailable". */}
+          {/* A select with no matching option renders blank ("nothing chosen"), so keep an unplugged pinned mic as an entry. */}
           {settings.inputDeviceId &&
             !inputDevices.some((d) => d.deviceId === settings.inputDeviceId) && (
               <option value={settings.inputDeviceId}>Selected microphone (not connected)</option>
@@ -541,12 +363,7 @@ export function SettingsScreen({
         </select>
       </div>
 
-      {/*
-        One group rather than two: "Processing" was a whole section wrapping
-        a single toggle, and "cleanup" is this codebase's internal name for
-        the post-transcription rewrite - not a word the UI uses anywhere the
-        user can see.
-      */}
+      {/* One group: "cleanup" is an internal name the UI never shows. */}
       <div className="settings-screen__group">
         <h2>Dictation</h2>
         <SettingRow
@@ -556,17 +373,7 @@ export function SettingsScreen({
         />
 
         <p className="settings-screen__field-label">Custom vocabulary</p>
-        {/*
-          The labels are the feature. Every earlier version of this control
-          was one text box, and the question it could never answer was "what
-          do I type?" - the correct word, or the wrong one? Naming both sides
-          removes the question rather than documenting an answer to it.
-
-          These words never reach recognition. The recogniser is handed a WAV
-          and nothing else, so this is a correction applied to what it wrote,
-          which is also why the left field can be autocompleted from history:
-          the app knows exactly what it has written before.
-        */}
+        {/* The labels are the feature: naming both sides removes "which word do I type?". These never reach recognition (it gets only a WAV); they correct its output, so the left field can autocomplete from history. */}
         <p className="settings-screen__hint">Fix words Blurt gets wrong.</p>
         <div className="settings-screen__correction">
           <label>
@@ -599,14 +406,9 @@ export function SettingsScreen({
             Add
           </button>
         </div>
-        {/*
-          A native datalist rather than a custom dropdown: it filters as you
-          type, needs no state, and stays a plain text input for anything not
-          in the list. Rarest words first - the ones a recogniser mangles are
-          the ones it does not know, which is the bottom of a frequency count.
-        */}
+        {/* Native datalist: filters as you type, needs no state. Rarest words first - what a recogniser mangles is what it doesn't know. */}
         <datalist id="vocab-history-words">
-          {historyWordSuggestions(historyRaws).map((word) => (
+          {wordSuggestions.map((word) => (
             <option key={word} value={word} />
           ))}
         </datalist>
@@ -690,13 +492,8 @@ export function SettingsScreen({
               />
               <div>
                 <span className="settings-screen__radio-title">{pttKeyLabel(keyId, platform)}</span>
-                {/* The consequence, not the mechanism - someone picking a
-                    hotkey needs to know this key can cost them focus, not
-                    why Windows does it. */}
-                {/* `platform`, not `pttStatus?.platform` - see its
-                    declaration. pttStatus arrives asynchronously and is null
-                    on first paint, so keying this off it made the note fade
-                    in a beat after the option it belongs to. */}
+                {/* The consequence, not the mechanism. */}
+                {/* `platform`, not `pttStatus?.platform` (async, null on first paint), or the note fades in after its option. */}
                 {keyId === 'AltRight' && platform === 'win32' && (
                   <span className="settings-screen__radio-desc">
                     Windows may move focus away when Alt is tapped on its own.
@@ -726,12 +523,11 @@ export function SettingsScreen({
 
       <div className="settings-screen__group">
         <h2>Background</h2>
-        {/* The toggle below already says it keeps running - this only needs
-            to add what that buys you, and how to actually quit. */}
+        {/* Follows the toggle below (see the `close` handler in main/index.ts); say only the one that is true. */}
         <p className="settings-screen__hint">
-          {platform === 'darwin'
-            ? 'Push to talk keeps working. Quit from the menu bar icon.'
-            : 'Push to talk keeps working. Quit from the tray icon.'}
+          {settings.runInBackground
+            ? `Closing the window keeps Blurt in the ${platform === 'darwin' ? 'menu bar' : 'tray'}; quit from its icon.`
+            : 'Closing the window quits Blurt.'}
         </p>
         <SettingRow
           label="Keep running when closed"
@@ -742,12 +538,7 @@ export function SettingsScreen({
 
       <div className="settings-screen__group">
         <h2>Updates</h2>
-        {/*
-          Reports only what the updater has actually observed - see
-          describeUpdateStatus. There is no "check now" button: a check runs
-          at startup and every few hours regardless, so the button would
-          mostly be a way to re-ask a question already answered on screen.
-        */}
+        {/* Only what the updater has observed (see describeUpdateStatus). No "check now": a check already runs at startup and every few hours. */}
         <p className="settings-screen__hint">{describeUpdateStatus(updateStatus)}</p>
         {updateStatus.state === 'downloading' && (
           <div className="settings-screen__progress-track">
@@ -759,13 +550,7 @@ export function SettingsScreen({
         )}
         {updateStatus.state === 'ready' && (
           <>
-            {/*
-              Offered, never forced. Quitting is what applies the update
-              anyway, so this is a shortcut for someone who would rather not
-              wait - and it is held back mid-dictation, which is reachable
-              from this screen because the global hotkey starts a dictation
-              from whatever tab is open.
-            */}
+            {/* A shortcut (quitting applies the update anyway), held back mid-dictation: the global hotkey can start one from any tab. */}
             <button
               type="button"
               className="settings-screen__update-action"
@@ -774,9 +559,7 @@ export function SettingsScreen({
             >
               Restart now
             </button>
-            {/* A visible line rather than a `title` tooltip: a disabled
-                button does not fire the mouse events a tooltip needs, so the
-                explanation for why it is dead has to be on the page. */}
+            {/* A visible line, not a `title`: a disabled button fires no mouse events, so a tooltip never shows. */}
             {isDictationInProgress(dictationPhase) && (
               <p className="settings-screen__hint">Finish the current dictation first.</p>
             )}
@@ -805,8 +588,19 @@ export function SettingsScreen({
             Could not register - it may already be in use.
           </p>
         )}
+        {hotkeyStatus === 'unsaved' && (
+          <p className="settings-screen__status settings-screen__status--error">Not saved.</p>
+        )}
       </div>
-      <AdvancedSection />
+      <p>
+        <button
+          type="button"
+          className="settings-screen__logs-link"
+          onClick={() => void window.api.log.openFolder()}
+        >
+          Open logs folder
+        </button>
+      </p>
     </section>
   )
 }

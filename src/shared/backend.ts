@@ -1,120 +1,49 @@
 /**
- * The InferenceBackend contract.
- *
- * This is the single seam between the app and whatever is actually doing
- * speech recognition / text generation. Satisfied by `LitertBackend`
- * (src/main/backend/litertBackend.ts), which spawns Google LiteRT-LM running
- * Gemma as a subprocess sidecar, talks to it over HTTP, and adapts its output
- * to this same shape - or by `UnavailableBackend`
- * (src/main/backend/backendController.ts) as an error-state placeholder
- * whenever that failed to start.
- *
- * The interface only ever runs in the Electron *main* process. The
- * renderer never talks to it directly - it goes through the typed IPC
- * bridge exposed on `window.api` by the preload script. See
- * src/main/ipc/*.ts for the IPC plumbing and src/preload/index.ts for the
- * renderer-facing surface.
+ * The InferenceBackend contract: the seam between the app and whatever does speech recognition
+ * and text generation (`LitertBackend`, or `UnavailableBackend` as an error placeholder).
+ * It runs in the main process only; the renderer goes through the IPC bridge on `window.api`.
  */
 
 import type { Accelerator } from './types'
 
-/** A single 16-bit PCM audio chunk, mono, 16kHz. */
+/** Sample rate of every PCM chunk, from capture to the recogniser, which accepts nothing else. */
+export const PCM_SAMPLE_RATE = 16000
+
+/** A single 16-bit PCM audio chunk, mono, at `PCM_SAMPLE_RATE`. */
 export type AudioChunk = Int16Array
 
 /**
- * Wire format used to carry an audio chunk across the renderer -> main IPC
- * boundary (ArrayBuffers survive structured cloning unambiguously; re-typing
- * a bare TypedArray after the hop is not guaranteed, so we tag it as a plain
- * ArrayBuffer instead). Always raw PCM16 from the AudioWorklet capture
- * pipeline - see useAudioCapture.ts, which fails visibly rather than falling
- * back to a different format if that pipeline is unavailable.
+ * Audio chunk wire format across renderer -> main IPC: a plain ArrayBuffer, because a
+ * TypedArray's type isn't guaranteed to survive structured cloning. Always raw PCM16.
  */
 export interface AudioChunkPayload {
   buffer: ArrayBuffer
-  sampleRate: number
 }
 
 export type TransformMode = 'keypoints' | 'formal' | 'short' | 'long'
 
-/**
- * Deliberately just the sample rate.
- *
- * This used to also carry `vocabulary` ("proper nouns the recognizer should
- * bias towards") and `language`. Neither survived the move to a dedicated
- * recogniser: `/blurt/transcribe` is handed a WAV and nothing else (see
- * resources/asr.py), so both were stored on the session and then read by
- * nobody, while the renderer went on threading the user's custom vocabulary
- * through on every dictation. Custom vocabulary still has a real effect, but
- * only downstream, as a spelling hint in the cleanup prompt (see
- * `buildCleanupRequest`) - so that is where it is passed, and it is not
- * pretended to reach recognition. `language` had no meaning to add either:
- * the recogniser is English-only.
- */
-export interface StartSessionOptions {
-  /** Sample rate of the PCM audio that will be pushed via pushAudio. */
-  sampleRate?: number
-}
-
-/**
- * A live speech-to-text + text-processing backend.
- *
- * Lifecycle for a single dictation:
- *   1. `startSession(opts)` -> sessionId
- *   2. `pushAudio(sessionId, chunk)` repeatedly as audio arrives from the mic
- *      (partial transcripts stream out via `onPartialTranscript`)
- *   3. `endSession(sessionId)` -> final raw transcript
- *   4. `cleanup(rawTranscript)` -> polished transcript (fixes casing, strips
- *      filler words like "um"/"uh")
- *   5. optionally `transform(text, mode)` any number of times to re-derive
- *      Key Points / Formal / Short / Long versions
- *   6. optionally `voiceEdit(text, command)` to apply a spoken edit command
- *      such as "delete the last sentence" or "replace foo with bar"
- */
-/**
- * Backend connectivity state, surfaced to the renderer as a small status
- * pill in the app header. The LiteRT-LM sidecar backend moves through
- * starting -> ready, or -> error if the sidecar process fails to spawn,
- * never answers, or dies mid-session.
- */
+/** Connectivity state shown as the header pill: starting -> ready, or error if the sidecar fails to spawn, never answers, or dies. */
 export type BackendStatusState = 'starting' | 'ready' | 'error'
 
 export interface BackendStatus {
   state: BackendStatusState
   /**
-   * Short, user-facing reason, set when state is 'error' (or transiently
-   * while retrying). A few words - this is rendered inline on the Dictate
-   * screen beside a disabled record button, where the only question worth
-   * answering is "why can't I record". Engine diagnostics belong in
-   * `detail`, not here: a paragraph about import failures or sidecar exit
-   * codes is noise to someone who just needs to know a model isn't loaded.
+   * Short user-facing reason, set when state is 'error' (or while retrying). A few words,
+   * shown beside the disabled record button; engine diagnostics belong in `detail`.
    */
   message?: string
-  /**
-   * The underlying failure behind `message` - an engine stderr tail, a
-   * failed import, a sidecar that exited. Written to the log and offered as
-   * the status pill's hover title, never rendered inline.
-   */
+  /** The underlying failure behind `message` (stderr tail, sidecar exit); logged and shown as the pill's hover title. */
   detail?: string
   /**
-   * The accelerator a managed sidecar's engine actually ended up running
-   * on, once known - parsed from `serve_gpu.py`'s `BLURT_EFFECTIVE_BACKEND`
-   * stdout marker (see that file and `Sidecar`/`BackendController`).
-   * Undefined until observed, or when there's nothing to observe (mock
-   * backend, 'external' sidecar mode). Never assume this matches the
-   * requested `SidecarSettings.accelerator` - that's exactly the gap this
-   * field exists to close (GPU can be requested but silently fall back to
-   * CPU; this is the truth, not the request).
+   * The accelerator the engine actually ended up on, from serve_gpu.py's `BLURT_EFFECTIVE_BACKEND`
+   * marker; undefined until observed. GPU is always requested but can fall back to CPU.
    */
   effectiveAccelerator?: Accelerator
 }
 
 /**
- * A typed error surfaced out-of-band (not as a rejected Promise) for
- * failures that happen during a live session - e.g. a periodic partial
- * transcription request failing while the user is still recording, where
- * there's no Promise for the failure to reject. Emitted via the optional
- * `onError` hook some backends (the LiteRT-LM one) implement in addition to
- * the base `InferenceBackend` contract.
+ * An error surfaced out-of-band (no Promise to reject), e.g. a partial transcription failing
+ * mid-recording. Emitted via the optional `onError` some backends implement.
  */
 export interface BackendError {
   code:
@@ -123,39 +52,42 @@ export interface BackendError {
     | 'timeout'
     | 'parse_error'
     | 'unknown'
-    /** The accumulated audio buffer for a partial tick or the final session was empty/near-silent - skipped the model call rather than risk a hallucinated transcript. */
+    /** The audio was empty or near-silent, so the model call was skipped rather than risk a hallucinated transcript. */
     | 'no_audio'
   message: string
 }
 
-/**
- * Optional extra surface a backend may implement alongside
- * `InferenceBackend` to report out-of-band session errors. Checked with an
- * `in` guard at the IPC wiring layer (`src/main/ipc/backendIpc.ts`) so not
- * every `InferenceBackend` implementation is required to implement it.
- */
+/** Optional extra surface for out-of-band session errors; backendIpc.ts checks for it before use. */
 export interface BackendErrorSource {
   onError(listener: (sessionId: string, error: BackendError) => void): () => void
 }
 
+/**
+ * A live speech-to-text + text-processing backend. One dictation: `startSession()`, repeated
+ * `pushAudio()` (partials stream via `onPartialTranscript`), `endSession()` for the raw
+ * transcript, `cleanup()`, then optionally `transform()` / `voiceEdit()`.
+ */
 export interface InferenceBackend {
   /** Begin a new dictation session. Returns an opaque session id. */
-  startSession(opts?: StartSessionOptions): Promise<string>
+  startSession(): Promise<string>
 
   /** Feed the next chunk of captured microphone audio for a session. */
   pushAudio(sessionId: string, chunk: AudioChunk): void
 
-  /** Finish a session and resolve with the final raw transcript. */
+  /**
+   * Finish a session and resolve with the final raw transcript. Rejects when
+   * the final pass fails and nothing recovered from it or the live ticks
+   * covers at least half of the audio; if something does, resolves with that
+   * text and reports the failure via `onError`.
+   */
   endSession(sessionId: string): Promise<string>
 
   /** Subscribe to streaming partial-transcript updates. Returns an unsubscribe fn. */
   onPartialTranscript(listener: (sessionId: string, text: string) => void): () => void
 
   /**
-   * Polish a raw transcript: strip filler words, fix capitalization/punctuation.
-   * If `operationId` is given, incremental progress is emitted via
-   * `onTextStreamProgress` (keyed by that id) as the rewrite streams in -
-   * see that method's doc comment for why an id rather than the session id.
+   * Polish a raw transcript: strip filler words, fix capitalization/punctuation. With an
+   * `operationId`, progress streams via `onTextStreamProgress`.
    */
   cleanup(text: string, operationId?: string): Promise<string>
 
@@ -166,12 +98,8 @@ export interface InferenceBackend {
   voiceEdit(text: string, command: string, operationId?: string): Promise<string>
 
   /**
-   * Subscribe to incremental text for an in-flight `cleanup`/`transform`/
-   * `voiceEdit` call that was started with an `operationId`. Unlike
-   * `onPartialTranscript` (scoped to a dictation session that already
-   * exists) these calls have no natural id of their own, so the caller
-   * mints one and both sides key off it. Never fires for calls made without
-   * an `operationId`. Returns an unsubscribe fn.
+   * Subscribe to incremental text for a `cleanup`/`transform`/`voiceEdit` call made with an
+   * `operationId`. These calls have no session id, so the caller mints one. Returns an unsubscribe fn.
    */
   onTextStreamProgress(listener: (operationId: string, text: string) => void): () => void
 }

@@ -22,9 +22,7 @@ function App(): React.JSX.Element {
       <main className="app__content">
         {tab === 'dictate' && <DictateScreen session={session} />}
         {tab === 'history' && <HistoryScreen onOpenEntry={openHistoryEntry} />}
-        {/* The phase is only for the update section's "Restart now", which
-            must not be offered while a dictation is still running - see
-            isDictationInProgress. */}
+        {/* Phase only gates the update section's "Restart now" mid-dictation - see isDictationInProgress. */}
         {tab === 'settings' && <SettingsScreen dictationPhase={session.phase} />}
       </main>
     </div>

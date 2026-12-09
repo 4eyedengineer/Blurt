@@ -1,48 +1,18 @@
 /**
- * All assumptions about the LiteRT-LM sidecar's wire protocol live in this
- * one file, by design (see README "Slotting in the real backend"): every
- * function here is pure (no fetch/spawn/fs) so it's trivial to unit test
- * and trivial to adjust once the exact request/response shapes are
- * verified empirically against a real `litert-lm serve` instance.
- *
- * Verified against a real `litert-lm` 0.14.0 pip-installed server, from raw
- * req/resp captures:
- *   - `litert-lm serve` exposes an OpenAI-compatible
- *     `POST /v1/chat/completions`, with `stream: true` giving SSE
- *     (`text/event-stream`) chunks shaped like OpenAI's
- *     `chat.completion.chunk` objects, terminated by `data: [DONE]`. Matches
- *     exactly - no adjustments needed here.
- *   - Audio input was a user-message content part,
- *     `{ type: "input_audio", input_audio: { data: "<base64>", format: "wav" } }`,
- *     and worked: the engine base64-decodes `data` and requires a real
- *     RIFF/WAV container at any sample rate (headerless PCM16 silently
- *     returns `content: null` on an HTTP 200). Nothing sends audio to the
- *     LLM any more - transcription moved to a dedicated recogniser on the
- *     same sidecar process (see resources/asr.py) - so the request type and
- *     its builders are gone rather than kept warm. Recorded here because it
- *     is a verified fact about this server that would otherwise have to be
- *     rediscovered, not because anything still depends on it.
- *   - `GET /v1/models` is available and used as the "is the server up yet"
- *     health check (see sidecar.ts) - confirmed, though note it returns 200
- *     almost immediately even before the model is actually loaded (loading
- *     is lazy, on first real inference request).
- *   - No `usage`/token-count field in any response, streamed or not - if
- *     that's ever needed, it has to be estimated client-side.
- *   - The server (`http.server.HTTPServer`, not `ThreadingHTTPServer`) is
- *     single-threaded: a second request literally blocks on the TCP accept
- *     until the first fully completes. `LitertBackend` enqueues every
- *     outgoing request through one app-wide serial queue for this reason -
- *     see `litertBackend.ts`.
+ * All assumptions about the sidecar's wire protocol live in this file; every function is pure (no
+ * fetch/spawn/fs) so it is easy to unit test and adjust. Verified against a real `litert-lm` 0.14.0:
+ *   - `POST /v1/chat/completions` is OpenAI-compatible; `stream: true` gives SSE
+ *     `chat.completion.chunk` events ending in `data: [DONE]`. `GET /v1/models` is the health check.
+ *   - An `input_audio` content part needs a real RIFF/WAV container (headerless PCM16 silently
+ *     returns `content: null` on HTTP 200). Nothing sends audio to the LLM any more.
+ *   - No `usage`/token counts in any response.
+ *   - The server is single-threaded: a second request blocks until the first completes.
  */
-import type { TransformMode } from '../../shared/backend'
-
-// ---------------------------------------------------------------------------
-// Request types + builders
-// ---------------------------------------------------------------------------
+import { PCM_SAMPLE_RATE, type TransformMode } from '../../shared/backend'
 
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant'
-  /** Always plain text. The multi-part content array only ever existed to carry `input_audio`, which nothing sends any more - see this file's header. */
+  /** Always plain text (the multi-part array only existed to carry `input_audio`). */
   content: string
 }
 
@@ -53,11 +23,7 @@ export interface ChatCompletionRequestBody {
   temperature?: number
 }
 
-/**
- * "if you hear them" until the recogniser took over - the hint used to ride
- * along with audio. Cleanup only ever sees text, so the instruction is about
- * spelling what is already written, not about listening.
- */
+/** Cleanup only sees text, so the hint is about spelling what is already written, not about listening. */
 function vocabularyHint(vocabulary: string[] | undefined): string {
   const words = (vocabulary ?? []).map((w) => w.trim()).filter(Boolean)
   if (words.length === 0) return ''
@@ -65,30 +31,16 @@ function vocabularyHint(vocabulary: string[] | undefined): string {
 }
 
 /**
- * Written for text that has ALREADY been punctuated by the recogniser (see
- * resources/asr.py), which is why it reads as a list of things to leave alone
- * rather than a rewrite instruction. An earlier version opened "You are given
- * raw, unpunctuated speech-to-text output" - true only while Gemma did the
- * transcribing - and a model handed finished prose under that premise invents
- * work: expanding contractions, swapping conjunctions for synonyms, deleting
- * hedges the speaker actually said. All three were observed in real
- * dictations, and all three were already forbidden by that prompt's own
- * rules, which is the tell that the premise was the problem. The line giving
- * the model permission to return the input unchanged does most of the work.
+ * Written for text the recogniser has ALREADY punctuated, so it lists things to leave alone rather
+ * than giving a rewrite instruction: a model told it was cleaning "raw, unpunctuated" text invents
+ * work (expanding contractions, swapping words, deleting hedges). Returning the input unchanged is
+ * permitted for the same reason.
  *
- * Numbers are the exception, because the recogniser is wrong in both
- * directions there. Across 184 dictations in a real history.json: Parakeet
- * spells quantities out on its own ("three point six", "twenty eight
- * gigabytes"), and Gemma, told the formatting was already correct, converted
- * digits the other way ("28 gigabits" -> "twenty-eight gigabits"). Nothing
- * here can reach the recogniser, so this prompt is the only place either can
- * be fixed - and it has to be stated as an exception, since under a blanket
- * "change nothing else" the model correctly left "three point six" alone.
+ * Numbers are the stated exception: Parakeet spells quantities out, Gemma converts digits the other
+ * way, nothing upstream can fix either, and under a blanket "change nothing else" the model
+ * correctly left "three point six" alone.
  *
- * Keep the prompt itself instructional. Rationale, history and evidence
- * belong in this comment, where they cost nothing; every sentence inside the
- * template literal is paid for on every dictation and competes with the rules
- * for the model's attention.
+ * Keep the prompt itself instructional: every sentence in it is paid for on every dictation.
  */
 const CLEANUP_SYSTEM_PROMPT = `Clean up dictated text.
 
@@ -130,11 +82,7 @@ export function buildCleanupRequest(params: BuildCleanupRequestParams): ChatComp
   }
 }
 
-/**
- * The text these act on arrives as the user message, so each prompt says what
- * to produce and stops - "the following text" described a single-message
- * layout this has never used.
- */
+/** Each prompt says what to produce and stops; the text itself arrives as the user message. */
 const TRANSFORM_PROMPTS: Record<TransformMode, string> = {
   keypoints:
     'Rewrite the text as a bullet-point summary of its key points, one point per bullet, using "- " as the marker. Output only the bullet list.',
@@ -166,22 +114,9 @@ export function buildTransformRequest(
 }
 
 /**
- * A minimal, non-streaming request whose only purpose is to force the
- * sidecar's lazy model load to happen up front instead of on the user's
- * first real utterance. Verified empirically that the first request against
- * a cold engine pays a multi-second load cost (~5.6s for E2B on CPU) vs.
- * ~1.4s once warm. Non-streaming so the caller doesn't need SSE plumbing
- * just to throw the result away.
- *
- * Text only, deliberately. This used to also carry ~0.3s of silent
- * `input_audio`, because the audio submodel loads lazily and separately from
- * the text backbone (per the HuggingFace model card) and a text-only warmup
- * leaves it cold. That was the right thing to do while Gemma did the
- * transcribing. It no longer does (see resources/asr.py), so the audio part
- * was paying to pull a multi-GB submodel into memory at every startup to
- * warm a path nothing calls. What the LLM is actually asked for now -
- * cleanup, transforms, voice edit - is all text, and the text backbone is
- * what this warms.
+ * A minimal non-streaming request that forces the sidecar's model load up front instead of on the
+ * first real utterance (~5.6 s cold vs ~1.4 s warm for E2B on CPU). Text only: Gemma no longer
+ * transcribes, so there is no audio submodel to warm.
  */
 export function buildWarmupRequest(model: string): ChatCompletionRequestBody {
   return {
@@ -208,8 +143,6 @@ export function buildVoiceEditRequest(
     messages: [
       {
         role: 'system',
-        // "spoken or typed" told the model how the command reached it, which
-        // is not something it can act on - both arrive here as the same text.
         content:
           'Apply the command to the text and return the result. Do exactly what the command asks and change nothing else. Output only the edited text. No preamble, explanation or quotation marks.'
       },
@@ -218,20 +151,14 @@ export function buildVoiceEditRequest(
   }
 }
 
-// ---------------------------------------------------------------------------
-// Response / SSE parsing
-// ---------------------------------------------------------------------------
-
 export interface SSEEvent {
   event?: string
   data: string
 }
 
 /**
- * Splits a growing text buffer into complete SSE events (separated by a
- * blank line, per the SSE spec) plus whatever incomplete tail remains.
- * Pure/stateless: callers own the buffer and feed the returned remainder
- * back in on the next chunk.
+ * Splits a growing buffer into complete SSE events (blank-line separated) plus the incomplete tail.
+ * Stateless: callers feed the remainder back in with the next chunk.
  */
 export function parseSSEBuffer(buffer: string): { events: SSEEvent[]; remainder: string } {
   const normalized = buffer.replace(/\r\n/g, '\n')
@@ -249,8 +176,7 @@ export function parseSSEBuffer(buffer: string): { events: SSEEvent[]; remainder:
       } else if (line.startsWith('data:')) {
         dataLines.push(line.slice('data:'.length).replace(/^ /, ''))
       }
-      // Other SSE fields (id:, retry:, comments starting with ':') are
-      // intentionally ignored - not needed for this protocol.
+      // Other SSE fields (id:, retry:, comments) are ignored; not needed here.
     }
     if (dataLines.length > 0) {
       events.push({ event, data: dataLines.join('\n') })
@@ -281,10 +207,8 @@ interface ChatCompletionChunkShape {
 }
 
 /**
- * Extracts the incremental text delta from one `chat.completion.chunk`-like
- * SSE payload. Falls back to `choices[0].message.content` (some servers
- * send the full message on the final chunk instead of a delta) so a minor
- * shape deviation doesn't silently drop output.
+ * Extracts the text delta from one `chat.completion.chunk` payload, falling back to
+ * `choices[0].message.content` (some servers send the full message on the final chunk).
  */
 export function extractDeltaFromChatCompletionChunk(json: unknown): string | null {
   const obj = json as ChatCompletionChunkShape
@@ -310,10 +234,8 @@ const PREAMBLE_LINE_PATTERN =
   /^(here('s| is)|sure[,!]?|certainly[,!]?|okay[,!]?|of course[,!]?)\b.*[:-]\s*$/i
 
 /**
- * Best-effort cleanup of model output that ignores "output only the text"
- * instructions: strips `<think>...</think>` reasoning blocks, unwraps a
- * single wrapping markdown code fence, strips wrapping quotes, and drops a
- * leading "Here is the cleaned text:"-style preamble line if present.
+ * Best-effort cleanup of model output that ignores "output only the text": strips `<think>` blocks,
+ * a wrapping code fence or quotes, and a leading "Here is the cleaned text:"-style line.
  */
 export function stripModelPreamble(text: string): string {
   let out = text.replace(/<think>[\s\S]*?<\/think>/gi, '').trim()
@@ -336,17 +258,9 @@ export function stripModelPreamble(text: string): string {
   return out
 }
 
-// ---------------------------------------------------------------------------
-// Audio encoding
-// ---------------------------------------------------------------------------
-
 /**
- * Root-mean-square amplitude of a PCM16 sample buffer, in raw int16 units
- * (0 .. ~32767). Used to detect an empty/near-silent accumulated capture
- * buffer before wasting a model call on it - a 44-byte WAV of pure silence
- * still gets *some* answer out of the model, which tends to be a confident
- * hallucination rather than an empty string (see LitertBackend's silence
- * guard).
+ * Root-mean-square amplitude of PCM16 samples, in raw int16 units (0 .. ~32767). Detects an empty or
+ * near-silent buffer before a model call that would hallucinate (see LitertBackend's silence guard).
  */
 export function computeRms(samples: Int16Array): number {
   if (samples.length === 0) return 0
@@ -371,20 +285,10 @@ export function concatInt16(chunks: Int16Array[]): Int16Array {
 }
 
 /**
- * Extracts one contiguous sub-range `[startMs, endMs)` of audio-time from
- * `chunks` (pushed in order), where `chunksStartMs` is the audio-time
- * position of the very first sample in `chunks[0]` - i.e. `chunks` doesn't
- * have to start at time zero, it's whatever trailing slice the caller kept.
- *
- * Only touches the chunks that actually overlap the requested range (skips
- * whole chunks outside it without copying their data), so as long as the
- * caller keeps `chunks` itself bounded to roughly the range it will ever
- * ask for (see `LitertBackend`'s `recentChunks` rolling buffer), this stays
- * cheap regardless of total session length - the whole point of the
- * rolling-window partial-tick design.
- *
- * Pure/stateless: rounds ms to the nearest sample, clamps `startMs` up to
- * `chunksStartMs` if it asks further back than `chunks` actually covers.
+ * Extracts `[startMs, endMs)` of audio-time from `chunks`, where `chunksStartMs` is the position of
+ * `chunks[0]`'s first sample (the caller keeps only a trailing slice). Skips chunks outside the range
+ * without copying, so cost follows the range, not the session length. Rounds ms to the nearest
+ * sample and clamps `startMs` up to `chunksStartMs`.
  */
 export function sliceTrailingWindow(
   chunks: Int16Array[],
@@ -420,7 +324,7 @@ export function sliceTrailingWindow(
 }
 
 /** Encodes mono PCM16 samples as a standard 44-byte-header WAV file. */
-export function pcm16ToWavBuffer(samples: Int16Array, sampleRate = 16000): Buffer {
+export function pcm16ToWavBuffer(samples: Int16Array, sampleRate = PCM_SAMPLE_RATE): Buffer {
   const numChannels = 1
   const bitsPerSample = 16
   const bytesPerSample = bitsPerSample / 8
@@ -450,6 +354,6 @@ export function pcm16ToWavBuffer(samples: Int16Array, sampleRate = 16000): Buffe
   return buffer
 }
 
-export function pcm16ToWavBase64(samples: Int16Array, sampleRate = 16000): string {
+export function pcm16ToWavBase64(samples: Int16Array, sampleRate = PCM_SAMPLE_RATE): string {
   return pcm16ToWavBuffer(samples, sampleRate).toString('base64')
 }

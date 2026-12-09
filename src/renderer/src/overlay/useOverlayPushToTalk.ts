@@ -1,9 +1,15 @@
 import { useCallback, useEffect, useReducer, useRef } from 'react'
 import type { AudioChunkPayload } from '@shared/backend'
 import { useAudioCapture } from '../hooks/useAudioCapture'
-import { initialOverlayState, overlayReducer, type OverlayPhase } from './overlayState'
+import {
+  initialOverlayState,
+  overlayReducer,
+  type OverlayAction,
+  type OverlayPhase
+} from './overlayState'
 import type { DiffToken } from '../lib/wordDiff'
 import { playReadyTone } from '../lib/readyTone'
+import { errorMessage } from '../lib/errorMessage'
 
 /** How long the compact inline diff-reveal stays up in the pill before settling to the plain final text. */
 const REVEAL_SETTLE_MS = 1500
@@ -17,29 +23,35 @@ export interface UseOverlayPushToTalk {
   copied: boolean
   pasted: boolean
   pasteMessage: string | null
+  /** The pasted text is the raw transcript - cleanup failed. See overlayState.pasteBadge. */
+  cleanupFailed: boolean
+  /** The pasted text is only part of the dictation - the final pass failed. See overlayState.pasteBadge. */
+  incomplete: boolean
   errorMessage: string | null
 }
 
 /**
- * Drives the overlay's own dictation session from main-process 'ptt-*' IPC
- * events (see src/main/overlayController.ts), reusing the exact same
- * `window.api.dictation.*` bridge and `useAudioCapture` hook the main
- * Dictate screen uses (src/renderer/src/hooks/useDictationSession.ts) - so
- * there is exactly one place (backendIpc.ts) that talks to the active
- * InferenceBackend.
+ * Drives the overlay's dictation session from main-process 'ptt-*' IPC events (see overlayController.ts).
+ *
+ * Every hold is an "epoch": start, stop and cancel each bump it, and every await re-checks it. A short hold's key-up
+ * routinely lands mid-`start()`, and a slow cleanup outlives the next key-down; the interrupted one must tidy up
+ * after itself and leave the pill to the newer hold.
  */
 export function useOverlayPushToTalk(): UseOverlayPushToTalk {
   const [state, dispatch] = useReducer(overlayReducer, initialOverlayState)
   const sessionIdRef = useRef<string | null>(null)
   const unsubscribePartialRef = useRef<() => void>(() => {})
   const settleTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
-  /**
-   * When the first PCM chunk of this hold arrived, i.e. when capture was
-   * genuinely live - null until then. Used both to fire the ready tone
-   * exactly once and as the start of the dictation's duration: the ~1s
-   * device-open window before this is dead air the user wasn't speaking
-   * into, so timing from the keypress would understate their real WPM.
-   */
+  const epochRef = useRef(0)
+  /** Epoch of the `start()` still awaiting settings/session/mic, or null. */
+  const startingEpochRef = useRef<number | null>(null)
+  /** This hold's start failed and `failStart` has already reported it: the key release has nothing left to say. */
+  const startFailedRef = useRef(false)
+  /** The previous hold's `audio.stop()` - the next hold must not start until its last chunk has been delivered. */
+  const audioStoppedRef = useRef<Promise<void>>(Promise.resolve())
+  /** True from key-up until the next hold starts: a chunk arriving now is the flush of audio already captured. */
+  const releasedRef = useRef(false)
+  /** When the first PCM chunk of this hold arrived (capture genuinely live), else null. Fires the ready tone once and starts the duration clock, so device-open dead air doesn't understate WPM. */
   const captureLiveAtRef = useRef<number | null>(null)
 
   const clearSettleTimer = useCallback(() => {
@@ -50,180 +62,264 @@ export function useOverlayPushToTalk(): UseOverlayPushToTalk {
   }, [])
 
   const handleChunk = useCallback((payload: AudioChunkPayload) => {
-    if (!sessionIdRef.current) return
-    // The first chunk is the only honest "you can talk now" signal - it
-    // means the mic is open and PCM is flowing, which is up to a second or
-    // two after the key went down (see readyTone.ts).
+    const sessionId = sessionIdRef.current
+    if (!sessionId) return
+    // The first chunk is the only honest "you can talk now" signal (see readyTone.ts).
     if (captureLiveAtRef.current === null) {
+      // After key-up it's only the flush of a hold that never went live: no tone, nothing worth transcribing.
+      if (releasedRef.current) return
       captureLiveAtRef.current = Date.now()
       playReadyTone()
     }
-    window.api.dictation.pushAudio(sessionIdRef.current, payload)
+    window.api.dictation.pushAudio(sessionId, payload)
   }, [])
 
-  const audio = useAudioCapture(handleChunk)
+  const { start: startCapture, stop: stopCapture, level: micLevel } = useAudioCapture(handleChunk)
+
+  /** Tears down a backend session whose result nobody wants. Logged if the backend objects. */
+  const discardSession = useCallback((sessionId: string) => {
+    window.api.dictation.endSession(sessionId).catch((err: unknown) => {
+      const reason = errorMessage(err)
+      window.api.log.rendererError(`overlay could not end a discarded session: ${reason}`)
+    })
+  }, [])
+
+  /** Ends `sessionId` unless stop()/cancel() already took it, which they do by clearing the ref. */
+  const releaseSessionIfOwned = useCallback(
+    (sessionId: string) => {
+      if (sessionIdRef.current !== sessionId) return
+      sessionIdRef.current = null
+      unsubscribePartialRef.current()
+      unsubscribePartialRef.current = () => {}
+      discardSession(sessionId)
+    },
+    [discardSession]
+  )
+
+  /** The hold could not begin: say why, let the pill settle away on its own, and report back so main hides the window. */
+  const failStart = useCallback(
+    (message: string) => {
+      startFailedRef.current = true
+      dispatch({ type: 'failed', message })
+      clearSettleTimer()
+      settleTimerRef.current = setTimeout(() => {
+        dispatch({ type: 'reset' })
+        settleTimerRef.current = null
+      }, REVEAL_SETTLE_MS)
+      window.api.overlay.sendResult({
+        rawTranscript: '',
+        cleanedText: '',
+        durationMs: 0,
+        error: message
+      })
+    },
+    [clearSettleTimer]
+  )
 
   const start = useCallback(async () => {
-    clearSettleTimer()
-    captureLiveAtRef.current = null
-    dispatch({ type: 'start' })
-    // Read fresh every hold rather than caching: the overlay window has no
-    // SettingsProvider, and this is a main-process memory read, so keeping
-    // it current costs nothing and can never act on a stale device.
-    // Guarded for the reason `stop`'s doc comment gives just below: the pill
-    // is already on screen by this point, and it is only ever taken down in
-    // response to a result. An unusable backend - no model installed, engine
-    // failed to start - rejects here, and unguarded that left the pill
-    // floating with no way to dismiss it and no explanation, on the app's
-    // primary path. Same treatment as a microphone failure: say what
-    // happened, report it, and let it settle away on its own.
-    let inputDeviceId: string
-    let sessionId: string
+    const epoch = ++epochRef.current
+    const interrupted = (): boolean => epochRef.current !== epoch
+    startingEpochRef.current = epoch
+    startFailedRef.current = false
     try {
-      ;({ inputDeviceId } = await window.api.settings.get())
-      sessionId = await window.api.dictation.startSession({ sampleRate: 16000 })
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err)
-      window.api.log.rendererError(`overlay could not start a dictation session: ${reason}`)
-      dispatch({ type: 'failed', message: reason })
+      // The previous hold may still be handing over its last chunk, which handleChunk would route into this hold's session.
+      await audioStoppedRef.current
+      if (interrupted()) return
+
       clearSettleTimer()
-      settleTimerRef.current = setTimeout(() => {
-        dispatch({ type: 'reset' })
-        settleTimerRef.current = null
-      }, REVEAL_SETTLE_MS)
-      window.api.overlay.sendResult({
-        rawTranscript: '',
-        cleanedText: '',
-        durationMs: 0,
-        error: reason
+      captureLiveAtRef.current = null
+      releasedRef.current = false
+      dispatch({ type: 'start' })
+      // Settings are read fresh each hold (no SettingsProvider here; cheap main-process read) so a stale device is never used.
+      // Guarded: the pill is already up and only a result takes it down, so an unusable backend rejecting here
+      // would leave it floating undismissable. Treated like a mic failure: say why, report, let it settle.
+      let inputDeviceId: string
+      let sessionId: string
+      try {
+        ;({ inputDeviceId } = await window.api.settings.get())
+        if (interrupted()) return
+        sessionId = await window.api.dictation.startSession()
+      } catch (err) {
+        const reason = errorMessage(err)
+        window.api.log.rendererError(`overlay could not start a dictation session: ${reason}`)
+        // stop() or cancel() already handled the pill and reported back; it may now belong to a newer hold.
+        if (interrupted()) return
+        failStart(reason)
+        return
+      }
+      if (interrupted()) {
+        // Released while the backend was starting the session; nothing else knows it exists.
+        discardSession(sessionId)
+        return
+      }
+      sessionIdRef.current = sessionId
+      unsubscribePartialRef.current = window.api.dictation.onPartialTranscript((sid, text) => {
+        if (sid === sessionId) dispatch({ type: 'partial', text })
       })
-      return
+
+      try {
+        const outcome = await startCapture({ deviceId: inputDeviceId })
+        // 'cancelled': key came up while the mic opened; stop() or cancel() already took the session.
+        if (outcome === 'cancelled' || interrupted()) {
+          releaseSessionIfOwned(sessionId)
+          return
+        }
+      } catch (err) {
+        const reason = errorMessage(err)
+        window.api.log.rendererError(`overlay mic capture failed: ${reason}`)
+        if (interrupted()) return
+        releaseSessionIfOwned(sessionId)
+        failStart(`Microphone capture failed: ${reason}`)
+      }
+    } finally {
+      if (startingEpochRef.current === epoch) startingEpochRef.current = null
     }
-    sessionIdRef.current = sessionId
-    const offPartial = window.api.dictation.onPartialTranscript((sid, text) => {
-      if (sid === sessionId) dispatch({ type: 'partial', text })
-    })
-    unsubscribePartialRef.current = offPartial
-    try {
-      await audio.start({ deviceId: inputDeviceId })
-    } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err)
-      window.api.log.rendererError(`overlay mic capture failed: ${reason}`)
-      unsubscribePartialRef.current()
-      sessionIdRef.current = null
-      void window.api.dictation.endSession(sessionId).catch(() => {})
-      dispatch({ type: 'failed', message: `Microphone capture failed: ${reason}` })
-      clearSettleTimer()
-      settleTimerRef.current = setTimeout(() => {
-        dispatch({ type: 'reset' })
-        settleTimerRef.current = null
-      }, REVEAL_SETTLE_MS)
-    }
-  }, [audio, clearSettleTimer])
+  }, [startCapture, clearSettleTimer, discardSession, failStart, releaseSessionIfOwned])
 
   /**
-   * Always reports back to the main process - success or failure. The pill
-   * is only ever hidden in response to this (see overlayController.ts), so
-   * a silent early return or a thrown transcription error would leave it
-   * floating on screen forever with no way to dismiss it.
+   * Must report back to main exactly once per hold, success or failure (a failed start already did, in `failStart`):
+   * the pill is only hidden in response (see overlayController.ts), so a silent return would leave it up forever.
+   *
+   * A result arriving after a newer hold started is still sent to main (pasted, recorded) but never dispatched into the pill.
    */
   const stop = useCallback(async () => {
+    const startInFlight = startingEpochRef.current === epochRef.current
+    const epoch = ++epochRef.current
+    const show = (action: OverlayAction): void => {
+      if (epochRef.current === epoch) dispatch(action)
+    }
+    const releasedAt = Date.now()
     const sessionId = sessionIdRef.current
-    sessionIdRef.current = null
-    unsubscribePartialRef.current()
-    audio.stop()
     const liveAt = captureLiveAtRef.current
-    captureLiveAtRef.current = null
+    releasedRef.current = true
+    unsubscribePartialRef.current()
+    unsubscribePartialRef.current = () => {}
+
+    // The start already failed and was reported (main took the pill down); a second result would log a duplicate error.
+    if (startFailedRef.current) {
+      startFailedRef.current = false
+      return
+    }
+
     if (!sessionId) {
+      // Released before the session existed: start() is still awaiting and will see the epoch change and bow out.
+      if (startInFlight) show({ type: 'reset' })
       window.api.overlay.sendResult({
         rawTranscript: '',
         cleanedText: '',
         durationMs: 0,
-        error: 'No dictation session was running when the key was released.'
+        error: startInFlight
+          ? 'the hold ended before the dictation session started'
+          : 'No dictation session was running when the key was released.'
       })
       return
     }
 
     dispatch({ type: 'stop' })
+    // Keep the session reachable until the last partial chunk has gone through handleChunk, or the final word is clipped.
+    const stopped = stopCapture()
+    audioStoppedRef.current = stopped
+    await stopped
+    if (sessionIdRef.current === sessionId) sessionIdRef.current = null
+    captureLiveAtRef.current = null
 
-    // Capture never went live: the key was released before the microphone
-    // finished opening, so not a single PCM chunk was produced and the
-    // backend has literally nothing (see LitertBackend.endSession's
-    // `hasAudio` check, which returns without calling the model at all).
-    // Nothing to show for it, so show nothing - the ready tone is what
-    // signals when the device is actually open. Logged, not displayed.
+    // Capture never went live: released before the mic opened, so no PCM chunk exists (endSession's `hasAudio` check skips
+    // the model). Show nothing - the ready tone signals the device is open - but still end the session.
     if (liveAt === null) {
-      dispatch({ type: 'reset' })
+      show({ type: 'reset' })
       window.api.overlay.sendResult({
         rawTranscript: '',
         cleanedText: '',
         durationMs: 0,
         error: 'capture never went live - the hold ended before the microphone opened'
       })
+      discardSession(sessionId)
       return
     }
 
-    const durationMs = Date.now() - liveAt
+    const durationMs = releasedAt - liveAt
+
+    // endSession rejects when nothing was recovered: a plain failure. It can also resolve with a fallback (live transcript or
+    // finished segments), signalled only by a session error emitted before it resolves; without this the pill reads
+    // "Pasted" over a fragment. Listened for from here, not key-down: an error during recording is a failed tick the final pass replaces.
+    let incomplete = false
+    const stopListening = window.api.dictation.onSessionError((sid) => {
+      if (sid === sessionId) incomplete = true
+    })
+    let raw: string
     try {
-      const raw = await window.api.dictation.endSession(sessionId)
-
-      // Nobody spoke. Skip cleanup entirely - handed an empty transcript,
-      // the cleanup model invents a plausible dictation rather than
-      // returning nothing (see isBlank in litertBackend.ts), and on this
-      // path that invented sentence would be pasted straight into whatever
-      // window the user was typing in.
-      //
-      // Straight back to idle with nothing shown. Saying "no speech
-      // detected" would be reporting a non-event: the user knows they
-      // didn't say anything, and a hold that captured nothing should read
-      // as nothing happening, not as an outcome worth announcing. The
-      // result still goes to the controller (which owns hiding the window
-      // and is what keeps the clipboard and history untouched) - it just
-      // has nothing in it.
-      if (!raw.trim()) {
-        dispatch({ type: 'reset' })
-        window.api.overlay.sendResult({ rawTranscript: '', cleanedText: '', durationMs })
-        return
-      }
-
-      const cleaned = await window.api.dictation.cleanup(raw)
-      dispatch({ type: 'cleaned', raw, text: cleaned })
-      // Clipboard copy/paste and the history write both fire immediately on
-      // cleanup completion - only the visual diff-reveal (settled via the
-      // timer below) lingers.
-      window.api.overlay.sendResult({ rawTranscript: raw, cleanedText: cleaned, durationMs })
-
-      clearSettleTimer()
-      settleTimerRef.current = setTimeout(() => {
-        dispatch({ type: 'settle' })
-        settleTimerRef.current = null
-      }, REVEAL_SETTLE_MS)
+      raw = await window.api.dictation.endSession(sessionId)
     } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err)
+      const reason = errorMessage(err)
       window.api.log.rendererError(`overlay dictation failed: ${reason}`)
-      dispatch({ type: 'failed', message: reason })
+      show({ type: 'failed', message: reason })
       window.api.overlay.sendResult({
         rawTranscript: '',
         cleanedText: '',
         durationMs,
         error: reason
       })
+      return
+    } finally {
+      stopListening()
     }
-  }, [audio, clearSettleTimer])
+
+    // Nobody spoke: skip cleanup, which would invent a plausible dictation (see isBlank in litertBackend.ts) and paste it
+    // into the user's window. Back to idle silently, but still report an empty result so the controller hides the
+    // window and leaves clipboard and history untouched.
+    if (!raw.trim()) {
+      show({ type: 'reset' })
+      window.api.overlay.sendResult({ rawTranscript: '', cleanedText: '', durationMs })
+      return
+    }
+
+    // A cleanup failure must not cost the user their words: the raw transcript still goes to main, flagged by `error`.
+    let cleaned: string
+    try {
+      cleaned = await window.api.dictation.cleanup(raw)
+    } catch (err) {
+      const reason = errorMessage(err)
+      window.api.log.rendererError(`overlay cleanup failed, using the raw transcript: ${reason}`)
+      show({ type: 'cleanup-failed', raw, incomplete })
+      window.api.overlay.sendResult({
+        rawTranscript: raw,
+        cleanedText: '',
+        durationMs,
+        error: `cleanup failed: ${reason}`
+      })
+      return
+    }
+
+    show({ type: 'cleaned', raw, text: cleaned, incomplete })
+    // Paste and history fire now; only the diff-reveal lingers (settled by the timer below).
+    window.api.overlay.sendResult({ rawTranscript: raw, cleanedText: cleaned, durationMs })
+
+    if (epochRef.current === epoch) {
+      clearSettleTimer()
+      settleTimerRef.current = setTimeout(() => {
+        dispatch({ type: 'settle' })
+        settleTimerRef.current = null
+      }, REVEAL_SETTLE_MS)
+    }
+  }, [stopCapture, clearSettleTimer, discardSession])
 
   const cancel = useCallback(() => {
+    epochRef.current++
     const sessionId = sessionIdRef.current
     sessionIdRef.current = null
     captureLiveAtRef.current = null
+    releasedRef.current = true
     unsubscribePartialRef.current()
-    audio.stop()
+    unsubscribePartialRef.current = () => {}
+    audioStoppedRef.current = stopCapture()
     clearSettleTimer()
     dispatch({ type: 'cancel' })
-    // Accidental tap - still tear down the backend session, but discard the
-    // result (no cleanup/copy/paste for a gesture the user didn't intend).
-    if (sessionId) void window.api.dictation.endSession(sessionId).catch(() => {})
-  }, [audio, clearSettleTimer])
+    // Accidental tap: still end the backend session, but discard the result (no cleanup/paste).
+    if (sessionId) discardSession(sessionId)
+  }, [stopCapture, clearSettleTimer, discardSession])
 
+  // Subscribed once: start/stop/cancel are stable (refs, dispatch, stable callbacks). A re-run would fire the cleanup,
+  // which clears the settle timer that moves the pill on to "Pasted".
   useEffect(() => {
     const offStart = window.api.overlay.onPttStart(() => void start())
     const offStop = window.api.overlay.onPttStop(() => void stop())
@@ -255,10 +351,12 @@ export function useOverlayPushToTalk(): UseOverlayPushToTalk {
     liveText: state.liveText,
     finalText: state.finalText,
     diffTokens: state.diffTokens,
-    micLevel: audio.level,
+    micLevel,
     copied: state.copied,
     pasted: state.pasted,
     pasteMessage: state.pasteMessage,
+    cleanupFailed: state.cleanupFailed,
+    incomplete: state.incomplete,
     errorMessage: state.errorMessage
   }
 }

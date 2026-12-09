@@ -1,41 +1,24 @@
 /**
- * Pure policy: given a catalog entry's approximate download size and a
- * `HardwareProbeResult`, decide whether this machine can even attempt this
- * model, and what's worth telling the user. No Electron/DOM/Node imports -
- * this runs identically in the main process (to gate a download - see
- * ModelManager.download) and in the renderer (to show the same numbers on
- * the Settings screen before the user commits to a download).
+ * Pure policy: can this machine attempt a model, and what to tell the user. No Electron/DOM/Node
+ * imports, so main (to gate downloads) and the renderer (Settings) compute identical numbers.
  */
 import type { ModelCatalogEntry } from './models'
 import type { HardwareProbeResult } from './hardware'
 
 const GIB = 1024 ** 3
 
-/**
- * The model is stored TWICE on disk once installed - once as the raw
- * downloaded `.litertlm` under `models/`, and again as `litert-lm import`'s
- * copy under `litert-lm-home/models/<alias>/model.litertlm` (see
- * ModelManager's class doc comment) - plus ~1 GiB of xnnpack shader caches
- * that show up alongside the imported copy. Measured on a real host for
- * Gemma 4 E2B (approxSizeBytes 2_588_147_712): models/ = 2.5G, litert-lm-home/
- * = 3.5G, i.e. very close to 2x the download plus 1 GiB - not the ~2.4 GB
- * the UI used to advertise as the total cost.
- */
+/** One copy of the model plus ~1 GiB of engine shader/weight caches that appear beside it. */
 export function requiredDiskBytes(approxSizeBytes: number): number {
-  return 2 * approxSizeBytes + GIB
+  return approxSizeBytes + GIB
 }
 
-/**
- * The weights have to be fully resident in RAM to run at all (even on CPU
- * once `resources/serve_gpu.py` falls back off GPU) - approxSizeBytes plus
- * 2 GiB of headroom for the OS, this app, and everything else running.
- */
+/** The weights must be fully resident in RAM, even on the CPU fallback: model size plus 2 GiB headroom. */
 export function requiredRamBytes(approxSizeBytes: number): number {
   return approxSizeBytes + 2 * GIB
 }
 
 export interface ModelRequirementsResult {
-  /** Hard stops - the download/run should not proceed while any of these are non-empty. */
+  /** Hard stops: download/run should not proceed while any exist. */
   blockers: string[]
   /** Non-blocking, e.g. "will run on CPU instead". */
   notes: string[]
@@ -46,22 +29,24 @@ function formatGiB(bytes: number): string {
 }
 
 /**
- * Disk and RAM are hard blockers - the download can't produce a usable model
- * without both. VRAM is NEVER a blocker: `resources/serve_gpu.py` falls back
- * to CPU when the GPU can't or won't take the model, just slower, so
- * insufficient VRAM is only ever a note - and only when VRAM is actually
- * known; an undetermined GPU produces no VRAM-related message at all rather
- * than guessing.
+ * Disk and RAM are hard blockers. VRAM never is (serve_gpu.py falls back to CPU): low VRAM is
+ * only a note, and only when VRAM is known. Disk is skipped for an `installed` model, whose
+ * space is already spent; RAM and VRAM still apply.
  */
 export function checkModelRequirements(
   entry: ModelCatalogEntry,
-  hardware: HardwareProbeResult
+  hardware: HardwareProbeResult,
+  options: { installed?: boolean } = {}
 ): ModelRequirementsResult {
   const blockers: string[] = []
   const notes: string[] = []
 
   const neededDisk = requiredDiskBytes(entry.approxSizeBytes)
-  if (hardware.freeDiskBytes !== null && hardware.freeDiskBytes < neededDisk) {
+  if (
+    !options.installed &&
+    hardware.freeDiskBytes !== null &&
+    hardware.freeDiskBytes < neededDisk
+  ) {
     blockers.push(
       `Needs about ${formatGiB(neededDisk)} free; this drive has ${formatGiB(hardware.freeDiskBytes)}.`
     )
@@ -83,8 +68,7 @@ export function checkModelRequirements(
       notes.push(`Not enough GPU VRAM - will run on CPU instead, slower.`)
     }
   }
-  // No GPU VRAM could be determined at all (no GPU detected, or the probe
-  // failed/timed out) - say nothing rather than guess either way.
+  // No VRAM determined: say nothing rather than guess.
 
   return { blockers, notes }
 }

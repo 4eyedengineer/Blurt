@@ -1,4 +1,4 @@
-import type { BrowserWindow, IpcMain } from 'electron'
+import type { BrowserWindow, IpcMain, IpcMainEvent } from 'electron'
 import { clipboard } from 'electron'
 import { IPC } from '../shared/ipc-channels'
 import type { SettingsStore } from './store/settingsStore'
@@ -10,17 +10,9 @@ import { computeStats } from '../shared/stats'
 import type { HistoryStore } from './store/historyStore'
 
 const AUTO_HIDE_MS = 2500
-/** Accidental taps get a much shorter grace period since there's nothing for the user to read. */
+/** Accidental taps have nothing to read, so hide sooner. */
 const CANCEL_HIDE_MS = 350
-/**
- * Hard ceiling on how long the pill may stay up after the key is released
- * while waiting for the renderer's result. The renderer always reports back
- * (success *or* failure - see useOverlayPushToTalk.stop's finally), so this
- * only fires if a transcription/cleanup request never settles at all (a hung
- * sidecar). Without it, that hangs the pill on screen permanently with no
- * way to dismiss it - which is exactly what a user hit. Logged when it
- * fires, since it always means something upstream never finished.
- */
+/** Ceiling on the pill staying up awaiting a result; only fires if a request never settles (hung sidecar). */
 const STUCK_HIDE_MS = 30_000
 
 interface OverlayResultPayload {
@@ -28,31 +20,50 @@ interface OverlayResultPayload {
   cleanedText: string
   /** Measured from the first captured PCM chunk, not the keypress - see useOverlayPushToTalk. */
   durationMs: number
-  /** Set instead of the text fields when the overlay's own dictation session failed - see useOverlayPushToTalk.stop. */
+  /**
+   * Set when the dictation failed. With no `rawTranscript` nothing was captured; with one
+   * (and an empty `cleanedText`) only cleanup failed and the raw words are used.
+   */
   error?: string
 }
 
+function isResultPayload(value: unknown): value is OverlayResultPayload {
+  if (typeof value !== 'object' || value === null) return false
+  const v = value as Record<string, unknown>
+  return (
+    typeof v.rawTranscript === 'string' &&
+    typeof v.cleanedText === 'string' &&
+    typeof v.durationMs === 'number' &&
+    (v.error === undefined || typeof v.error === 'string')
+  )
+}
+
 /**
- * The state machine that turns PushToTalkController's hold-start/hold-end/
- * accidental-tap events into overlay-window IPC. Deliberately thin: the
- * actual dictation session (startSession/pushAudio/endSession/cleanup) is
- * driven by the *overlay renderer itself* over the same
- * `window.api.dictation.*` bridge the main Dictate screen uses (see
- * src/renderer/src/overlay/useOverlayPushToTalk.ts) - this class only shows/
- * hides the window and tells the renderer when to start/stop, then handles
- * clipboard + paste injection once the renderer reports a cleaned result
- * back over IPC.overlay.result.
+ * Turns PushToTalkController hold events into overlay IPC. Thin: the overlay renderer drives
+ * the dictation session itself; this shows/hides the window and handles clipboard and paste
+ * when the result comes back over IPC.overlay.result.
  */
 export class OverlayController {
   private hideTimer: ReturnType<typeof setTimeout> | null = null
+  /** Bumped on every hold-start; a result is judged against it (see `handleResult`). */
+  private holdSeq = 0
+  /** True from hold-start until the key comes up again. */
+  private holdActive = false
+  /**
+   * Holds whose key is up but whose result hasn't arrived. Counted, not matched: results
+   * name no hold and can arrive out of order. The pill is the result's to touch only at zero.
+   */
+  private awaiting = 0
+  /** The active hold's start failed with the key still down, so its release owes no result. */
+  private activeHoldReported = false
 
   constructor(
     private readonly pushToTalk: PushToTalkController,
     private readonly getOverlayWindow: () => BrowserWindow | null,
     private readonly settingsStore: SettingsStore,
-    /** Overlay dictations land in the same history as the Dictate screen's - see `recordHistory`. */
+    /** Overlay dictations share the Dictate screen's history. */
     private readonly historyStore: HistoryStore,
-    /** Notifies the main window that history changed, so an open History screen re-reads it. */
+    /** Tells the main window to re-read history. */
     private readonly notifyHistoryChanged: () => void,
     ipcMain: IpcMain
   ) {
@@ -60,8 +71,23 @@ export class OverlayController {
     this.pushToTalk.on('hold-end', () => this.handleHoldEnd())
     this.pushToTalk.on('accidental-tap', () => this.handleAccidentalTap())
 
-    ipcMain.on(IPC.overlay.result, (_event, payload: OverlayResultPayload) => {
-      void this.handleResult(payload)
+    ipcMain.on(IPC.overlay.result, (event: IpcMainEvent, payload: unknown) => {
+      // The preload exposes sendResult to every window, but a result pastes into the user's
+      // focused app: only the overlay may send one.
+      const overlay = this.getOverlayWindow()
+      if (!overlay || overlay.isDestroyed() || event.sender !== overlay.webContents) {
+        log.warn('overlay: dropped an overlay result that did not come from the overlay window')
+        return
+      }
+      if (!isResultPayload(payload)) {
+        log.warn('overlay: dropped a malformed overlay result')
+        return
+      }
+      this.handleResult(payload).catch((err: unknown) => {
+        log.error(
+          `overlay: failed to handle a result: ${err instanceof Error ? err.message : String(err)}`
+        )
+      })
     })
   }
 
@@ -78,6 +104,9 @@ export class OverlayController {
   }
 
   private handleHoldStart(): void {
+    this.holdSeq++
+    this.holdActive = true
+    this.activeHoldReported = false
     this.clearHideTimer()
     const window = this.getOverlayWindow()
     if (window) showOverlayWindow(window)
@@ -85,72 +114,91 @@ export class OverlayController {
   }
 
   private handleHoldEnd(): void {
+    this.holdActive = false
     this.send(IPC.overlay.pttStop)
+    // Already reported and hidden for; nothing is coming.
+    if (this.activeHoldReported) return
+    this.awaiting++
     this.scheduleHide(STUCK_HIDE_MS, { warnOnFire: true })
   }
 
   private handleAccidentalTap(): void {
+    this.holdActive = false
     this.send(IPC.overlay.pttCancel)
     this.scheduleHide(CANCEL_HIDE_MS)
   }
 
   private async handleResult(payload: OverlayResultPayload): Promise<void> {
+    const hasRaw = payload.rawTranscript.trim() !== ''
+    // A result names no hold, and the renderer may still be cleaning up one dictation when the
+    // next key goes down. Such a result is still pasted and recorded, but must not touch a pill
+    // now showing a newer hold: only touch it while no hold is active or owed a result and none
+    // started since. The one result arriving with the key down is a failed start (an error, no
+    // words); it is the only thing that will take the pill down for that hold.
+    const failedStart = this.holdActive && this.awaiting === 0 && !!payload.error && !hasRaw
+    if (this.awaiting > 0) this.awaiting--
+    else if (failedStart) this.activeHoldReported = true
+
+    const seq = this.holdSeq
+    const pillIsFree = (): boolean =>
+      !this.holdActive && this.awaiting === 0 && this.holdSeq === seq
+    const hideSoon = (ms: number): void => {
+      if (pillIsFree() || failedStart) this.scheduleHide(ms)
+    }
+
     if (payload.error) {
       log.error(`overlay: dictation failed: ${payload.error}`)
-      this.scheduleHide(AUTO_HIDE_MS)
-      return
+      // Nothing was captured, so nothing to paste.
+      if (!hasRaw) {
+        hideSoon(AUTO_HIDE_MS)
+        return
+      }
     }
-    // Nobody spoke (see useOverlayPushToTalk.stop). Everything below this
-    // point is destructive when there's no text: `copyAndPaste` would
-    // overwrite whatever the user had on their clipboard with an empty
-    // string, and - with auto-paste on - fire Ctrl+V into their focused
-    // window. A hold that captured no speech must leave the machine exactly
-    // as it found it.
-    //
-    // Hidden on the short accidental-tap timer rather than AUTO_HIDE_MS:
-    // both are cases where there is nothing on the pill for the user to
-    // read, so leaving it up for the full "here is your result" beat just
-    // draws attention to a non-event. Only logged, never surfaced.
-    if (!payload.cleanedText.trim()) {
+    // Cleanup failed but transcription succeeded: use the raw words rather than dropping them.
+    const text =
+      payload.error && !payload.cleanedText.trim() ? payload.rawTranscript : payload.cleanedText
+    // Nobody spoke. Everything below is destructive with no text (it would blank the clipboard
+    // and fire Ctrl+V), so leave the machine as found; hide on the short timer as nothing is shown.
+    if (!text.trim()) {
       log.info('overlay: no speech detected - skipping clipboard, paste and history')
-      this.scheduleHide(CANCEL_HIDE_MS)
+      hideSoon(CANCEL_HIDE_MS)
       return
     }
+    // Filed before anything that can fail on the way to the clipboard.
+    this.recordHistory(payload, text)
     const { autoPaste, trailingSpace } = this.settingsStore.get().pushToTalk
-    // Padded for the clipboard only - `recordHistory` below deliberately
-    // files `payload.cleanedText`, so the stored transcript never carries a
-    // space that exists purely to separate it from the next one. trimEnd
-    // first so this can only ever add the one space, never a second.
-    const textToCopy = trailingSpace ? `${payload.cleanedText.trimEnd()} ` : payload.cleanedText
+    // Clipboard only: history stays unpadded. trimEnd so at most one space is added.
+    const textToCopy = trailingSpace ? `${text.trimEnd()} ` : text
     const outcome = await copyAndPaste(clipboard, textToCopy, autoPaste)
-    this.send(IPC.overlay.pasteStatus, outcome)
-    this.recordHistory(payload)
-    this.scheduleHide(AUTO_HIDE_MS)
+    if (pillIsFree()) {
+      this.send(IPC.overlay.pasteStatus, outcome)
+      this.scheduleHide(AUTO_HIDE_MS)
+    } else {
+      log.info(
+        'overlay: result arrived while the pill belongs to another hold - pasted, pill left alone'
+      )
+    }
   }
 
   /**
-   * Files an overlay dictation into the same history the Dictate screen
-   * writes to - a dictation is a dictation regardless of which surface
-   * captured it. Empty results are skipped (nothing was said; a blank row
-   * is noise, not history). Never throws: a history-write failure must not
-   * cost the user the clipboard/paste that already succeeded above.
+   * Files the dictation into history. Never throws, so a history failure can't cost the
+   * paste. `text` is what was pasted; if cleanup failed `cleanedText` stays empty rather than
+   * claiming a cleanup that never happened.
    */
-  private recordHistory(payload: OverlayResultPayload): void {
-    if (!payload.cleanedText.trim()) return
+  private recordHistory(payload: OverlayResultPayload, text: string): void {
+    if (!text.trim()) return
     try {
-      const stats = computeStats(payload.cleanedText, payload.durationMs)
+      const stats = computeStats(text, payload.durationMs)
       this.historyStore.save({
         rawTranscript: payload.rawTranscript,
         cleanedText: payload.cleanedText,
-        displayText: payload.cleanedText,
+        displayText: text,
         displayMode: 'none',
         wordCount: stats.wordCount,
         durationMs: stats.durationMs,
         wpm: stats.wpm
       })
-      // The History screen may already be open and listing stale rows -
-      // tell it to re-read rather than making the user navigate away and
-      // back to see what they just dictated.
+      // An open History screen would otherwise show stale rows.
       this.notifyHistoryChanged()
     } catch (err) {
       log.error(
@@ -160,18 +208,16 @@ export class OverlayController {
   }
 
   /**
-   * `warnOnFire` marks the one caller (`handleHoldEnd`) whose timer firing
-   * means something went wrong upstream rather than a result having been
-   * shown and read. It is passed explicitly because this used to infer it
-   * from `ms === STUCK_HIDE_MS` - which happened to work only because the
-   * three durations are distinct, and would have started mislabelling log
-   * lines the moment any two of them were tuned to the same value.
+   * `warnOnFire` marks the caller (`handleHoldEnd`) whose timer firing means something upstream
+   * never finished. Explicit rather than inferred from `ms`, which breaks if durations coincide.
    */
   private scheduleHide(ms: number, { warnOnFire = false } = {}): void {
     this.clearHideTimer()
     this.hideTimer = setTimeout(() => {
       if (warnOnFire) {
         log.warn(`overlay: no result ${ms}ms after key release - hiding anyway`)
+        // Write off what is owed, or one lost result would keep later ones from freeing the pill.
+        this.awaiting = 0
       }
       this.getOverlayWindow()?.hide()
       this.send(IPC.overlay.reset)

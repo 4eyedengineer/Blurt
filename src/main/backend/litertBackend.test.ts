@@ -1,4 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+vi.mock('../log', () => ({
+  log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+}))
+
+import { log } from '../log'
 import {
   DEFAULT_PARTIAL_INTERVAL_MS,
   DEFAULT_PARTIAL_WINDOW_MS,
@@ -7,6 +13,7 @@ import {
   LitertBackend
 } from './litertBackend'
 import { MAX_CLEANUP_CHARS } from './textChunker'
+import { PCM_SAMPLE_RATE } from '../../shared/backend'
 
 /** Encodes one OpenAI-style `chat.completion.chunk` SSE event carrying `delta`. */
 function sseChunk(delta: string): string {
@@ -40,9 +47,9 @@ function makeStreamingResponse(tokens: string[], delayMs = 5): Response {
   })
 }
 
-/** Non-silent PCM16 samples (a constant tone) - clears the RMS silence guard. */
-function tone(length: number): Int16Array {
-  return new Int16Array(length).fill(5000)
+/** `ms` milliseconds of non-silent PCM16 (a constant tone) - clears the RMS silence guard. */
+function tone(ms: number): Int16Array {
+  return new Int16Array(Math.round((ms * PCM_SAMPLE_RATE) / 1000)).fill(5000)
 }
 
 /**
@@ -80,13 +87,13 @@ function makeSlowTranscriptResponse(text: string, delayMs: number): Response {
 }
 
 /** Extracts the ms-duration of the WAV a captured transcription call sent. */
-function audioMsFromFetchCall(call: unknown[], sampleRate: number): number {
+function audioMsFromFetchCall(call: unknown[]): number {
   const init = call[1] as RequestInit
   const body = JSON.parse(init.body as string) as { wav?: string }
   if (!body.wav) throw new Error('no wav in transcription request body')
   const wavBytes = Buffer.from(body.wav, 'base64').length
   const pcmBytes = wavBytes - 44
-  return (pcmBytes / 2 / sampleRate) * 1000
+  return (pcmBytes / 2 / PCM_SAMPLE_RATE) * 1000
 }
 
 describe('LitertBackend - endSession reusing an in-flight partial tick', () => {
@@ -122,7 +129,7 @@ describe('LitertBackend - endSession reusing an in-flight partial tick', () => {
     })
     backend.onPartialTranscript((_sid, text) => partials.push(text))
 
-    const sessionId = await backend.startSession({ sampleRate: 1000 })
+    const sessionId = await backend.startSession()
 
     // One chunk representing 60ms of audio (> partialIntervalMs=50) fires a
     // tick synchronously (its fetch() call has been issued, but the fake
@@ -156,7 +163,7 @@ describe('LitertBackend - endSession reusing an in-flight partial tick', () => {
     })
     backend.onPartialTranscript((_sid, text) => partials.push(text))
 
-    const sessionId = await backend.startSession({ sampleRate: 1000 })
+    const sessionId = await backend.startSession()
     backend.pushAudio(sessionId, tone(60))
 
     await backend.endSession(sessionId)
@@ -192,7 +199,7 @@ describe('LitertBackend - endSession reusing an in-flight partial tick', () => {
       requestTimeoutMs: 5000
     })
 
-    const sessionId = await backend.startSession({ sampleRate: 1000 })
+    const sessionId = await backend.startSession()
     backend.pushAudio(sessionId, tone(60)) // fires tick #1 (slow, 30ms/token)
     backend.pushAudio(sessionId, tone(20)) // more audio arrives before endSession
 
@@ -230,7 +237,6 @@ describe('LitertBackend - rolling-window partial ticks', () => {
   it("keeps every partial tick's request audio bounded by partialWindowMs, regardless of total session length", async () => {
     fetchMock.mockImplementation(async () => makeTranscriptResponse('word'))
 
-    const sampleRate = 16000
     const partialWindowMs = 1000
     const backend = new LitertBackend({
       getBaseUrl: () => 'http://test-sidecar',
@@ -243,21 +249,18 @@ describe('LitertBackend - rolling-window partial ticks', () => {
       requestTimeoutMs: 5000
     })
 
-    const sessionId = await backend.startSession({ sampleRate })
+    const sessionId = await backend.startSession()
     const chunkMs = 300
-    const chunkSamples = Math.round((chunkMs / 1000) * sampleRate)
 
     // 10 pushes x 300ms = 3000ms of audio total - 3x the window size.
     for (let i = 0; i < 10; i++) {
-      backend.pushAudio(sessionId, tone(chunkSamples))
+      backend.pushAudio(sessionId, tone(chunkMs))
       await new Promise((r) => setTimeout(r, 20))
     }
 
     expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(9)
 
-    const audioMsPerCall = fetchMock.mock.calls.map((call) =>
-      audioMsFromFetchCall(call, sampleRate)
-    )
+    const audioMsPerCall = fetchMock.mock.calls.map((call) => audioMsFromFetchCall(call))
     for (const ms of audioMsPerCall) {
       // A little rounding slack; must never approach the 3000ms total.
       expect(ms).toBeLessThanOrEqual(partialWindowMs + 5)
@@ -294,7 +297,6 @@ describe('LitertBackend - rolling-window partial ticks', () => {
     let call = 0
     fetchMock.mockImplementation(async () => makeTranscriptResponse(rawPerTick[call++]))
 
-    const sampleRate = 1000 // 1 sample == 1ms, for easy arithmetic
     const backend = new LitertBackend({
       getBaseUrl: () => 'http://test-sidecar',
       modelId: 'e2b',
@@ -307,7 +309,7 @@ describe('LitertBackend - rolling-window partial ticks', () => {
     })
 
     const partials: string[] = []
-    const sessionId = await backend.startSession({ sampleRate })
+    const sessionId = await backend.startSession()
     backend.onPartialTranscript((_sid, text) => partials.push(text))
 
     for (let i = 0; i < 5; i++) {
@@ -354,7 +356,6 @@ describe('LitertBackend - rolling-window partial ticks', () => {
     let call = 0
     fetchMock.mockImplementation(async () => makeTranscriptResponse(rawPerTick[call++]))
 
-    const sampleRate = 1000
     const backend = new LitertBackend({
       getBaseUrl: () => 'http://test-sidecar',
       modelId: 'e2b',
@@ -367,7 +368,7 @@ describe('LitertBackend - rolling-window partial ticks', () => {
     })
 
     const partials: string[] = []
-    const sessionId = await backend.startSession({ sampleRate })
+    const sessionId = await backend.startSession()
     backend.onPartialTranscript((_sid, text) => partials.push(text))
 
     for (let i = 0; i < 5; i++) {
@@ -416,7 +417,6 @@ describe('LitertBackend - rolling-window partial ticks', () => {
     let call = 0
     fetchMock.mockImplementation(async () => makeTranscriptResponse(rawPerTick[call++]))
 
-    const sampleRate = 1000
     const backend = new LitertBackend({
       getBaseUrl: () => 'http://test-sidecar',
       modelId: 'e2b',
@@ -431,7 +431,7 @@ describe('LitertBackend - rolling-window partial ticks', () => {
     })
 
     const partials: string[] = []
-    const sessionId = await backend.startSession({ sampleRate })
+    const sessionId = await backend.startSession()
     backend.onPartialTranscript((_sid, text) => partials.push(text))
 
     for (let i = 0; i < 3; i++) {
@@ -444,7 +444,7 @@ describe('LitertBackend - rolling-window partial ticks', () => {
     // committed, and then stitched in front of every later window forever.
     expect(partials[partials.length - 1]).toBe('hello world how are you doing')
     // Every tick saw the session from the start, so nothing was ever stitched.
-    const windowMs = fetchMock.mock.calls.map((call) => audioMsFromFetchCall(call, sampleRate))
+    const windowMs = fetchMock.mock.calls.map((call) => audioMsFromFetchCall(call))
     expect(windowMs).toEqual([40, 80, 120])
   })
 
@@ -468,7 +468,6 @@ describe('LitertBackend - rolling-window partial ticks', () => {
   it('never lets the window cap eat into the overlap', async () => {
     fetchMock.mockImplementation(async () => makeTranscriptResponse('word'))
 
-    const sampleRate = 1000
     // Scaled 1:10 from the shipped 700/3000/800 so the ratios that produce
     // the squeeze are preserved.
     const partialWindowMs = 300
@@ -483,14 +482,14 @@ describe('LitertBackend - rolling-window partial ticks', () => {
       requestTimeoutMs: 5000
     })
 
-    const sessionId = await backend.startSession({ sampleRate })
+    const sessionId = await backend.startSession()
     for (let i = 0; i < 10; i++) {
       backend.pushAudio(sessionId, tone(70))
       await new Promise((r) => setTimeout(r, 20))
     }
 
     expect(fetchMock).toHaveBeenCalledTimes(10)
-    const windowMs = fetchMock.mock.calls.map((call) => audioMsFromFetchCall(call, sampleRate))
+    const windowMs = fetchMock.mock.calls.map((call) => audioMsFromFetchCall(call))
     // Previously [70, 140, 210, 280, 150, 220, 290, 300, 150, 220] - the 300
     // is the clipped tick, and it is the one whose overlap had collapsed.
     //
@@ -540,7 +539,7 @@ describe('LitertBackend - custom vocabulary', () => {
     const backend = backendWithVocabulary(['Quin -> Qwen'])
 
     const partials: string[] = []
-    const sessionId = await backend.startSession({ sampleRate: 1000 })
+    const sessionId = await backend.startSession()
     backend.onPartialTranscript((_sid, text) => partials.push(text))
 
     backend.pushAudio(sessionId, tone(40))
@@ -610,7 +609,7 @@ describe('LitertBackend - spiral guard (minPartialIdleGapMs)', () => {
       now: () => currentNow
     })
 
-    const sessionId = await backend.startSession({ sampleRate: 1000 })
+    const sessionId = await backend.startSession()
 
     // First tick: nothing has ever completed, so it launches immediately.
     backend.pushAudio(sessionId, tone(60))
@@ -676,7 +675,7 @@ describe('LitertBackend - endSession on a longer (multi-window) session', () => 
       requestTimeoutMs: 5000
     })
 
-    const sessionId = await backend.startSession({ sampleRate: 1000 })
+    const sessionId = await backend.startSession()
 
     // 3 ticks complete normally (each awaited out before the next push).
     for (let i = 0; i < 3; i++) {
@@ -719,7 +718,6 @@ describe('LitertBackend - endSession on a longer (multi-window) session', () => 
     let call = 0
     fetchMock.mockImplementation(async () => makeTranscriptResponse(perSegment[call++]))
 
-    const sampleRate = 1000 // 1 sample == 1ms
     const backend = new LitertBackend({
       getBaseUrl: () => 'http://test-sidecar',
       modelId: 'e2b',
@@ -732,13 +730,13 @@ describe('LitertBackend - endSession on a longer (multi-window) session', () => 
       requestTimeoutMs: 5000
     })
 
-    const sessionId = await backend.startSession({ sampleRate })
+    const sessionId = await backend.startSession()
     // 200s of audio: three full segments and a short remainder.
     backend.pushAudio(sessionId, tone(200_000))
     const final = await backend.endSession(sessionId)
 
     expect(fetchMock).toHaveBeenCalledTimes(4)
-    const segmentMs = fetchMock.mock.calls.map((call) => audioMsFromFetchCall(call, sampleRate))
+    const segmentMs = fetchMock.mock.calls.map((call) => audioMsFromFetchCall(call))
     // Each segment is capped, and each after the first starts 800ms back
     // inside its predecessor so a word on the boundary is heard whole.
     expect(segmentMs).toEqual([60_000, 60_000, 60_000, 22_400])
@@ -762,7 +760,7 @@ describe('LitertBackend - endSession on a longer (multi-window) session', () => 
       requestTimeoutMs: 5000
     })
 
-    const sessionId = await backend.startSession({ sampleRate: 1000 })
+    const sessionId = await backend.startSession()
     backend.pushAudio(sessionId, tone(30_000))
     const final = await backend.endSession(sessionId)
 
@@ -980,7 +978,7 @@ describe('LitertBackend - transcription goes to the recogniser, not the LLM', ()
       requestTimeoutMs: 5000
     })
 
-    const sessionId = await backend.startSession({ sampleRate: 1000 })
+    const sessionId = await backend.startSession()
     backend.pushAudio(sessionId, tone(500))
     await expect(backend.endSession(sessionId)).resolves.toBe('hello world')
 
@@ -1003,23 +1001,15 @@ describe('LitertBackend - transcription goes to the recogniser, not the LLM', ()
 
   /**
    * The recogniser answers 503 when its model files are missing (see
-   * serve_gpu.py's transcribe route). That has to surface as a real
-   * rejection: silently handing the audio back to the language model is
-   * exactly the fallback this change exists to remove, and would quietly
-   * restore the worse transcription nobody asked for.
-   */
-  /**
-   * The recogniser answers 503 when its model files are missing (see
    * serve_gpu.py's transcribe route). Two things have to hold. The failure
-   * has to reach the user - it does so on the out-of-band session-error
-   * channel, which is how every mid-session failure has always been
-   * reported (endSession itself resolves with whatever text it has rather
-   * than rejecting; see its catch blocks). And the audio must not then be
-   * handed to the language model instead: a silent fallback would restore
-   * exactly the worse transcription this change exists to remove, and hide
-   * that it had happened.
+   * has to reach the user: with no live text to fall back on, `endSession`
+   * rejects, because an empty string would read as "nobody spoke" - nothing
+   * on screen and nothing in the log. And the audio must not then be handed
+   * to the language model instead: a silent fallback would restore exactly
+   * the worse transcription this change exists to remove, and hide that it
+   * had happened.
    */
-  it('reports a missing recogniser and never falls back to the language model', async () => {
+  it('rejects when the recogniser is missing and never falls back to the language model', async () => {
     fetchMock.mockResolvedValue(
       new Response(JSON.stringify({ error: 'The speech recognition model is not installed.' }), {
         status: 503,
@@ -1033,18 +1023,15 @@ describe('LitertBackend - transcription goes to the recogniser, not the LLM', ()
       streamThrottleMs: 1,
       requestTimeoutMs: 5000
     })
-    const errors: string[] = []
-    backend.onError((_sid, err) => errors.push(err.message))
 
-    const sessionId = await backend.startSession({ sampleRate: 1000 })
+    const sessionId = await backend.startSession()
     backend.pushAudio(sessionId, tone(500))
-    await backend.endSession(sessionId)
+    await expect(backend.endSession(sessionId)).rejects.toThrow(/not installed/)
 
-    expect(errors.join(' ')).toMatch(/not installed/)
     expect(fetchMock.mock.calls.every((c) => !urlOf(c).includes('/v1/chat/completions'))).toBe(true)
   })
 
-  it('reports a response with no transcript in it rather than treating it as silence', async () => {
+  it('rejects on a response with no transcript in it rather than treating it as silence', async () => {
     fetchMock.mockResolvedValue(
       new Response(JSON.stringify({ unexpected: true }), {
         status: 200,
@@ -1058,14 +1045,687 @@ describe('LitertBackend - transcription goes to the recogniser, not the LLM', ()
       streamThrottleMs: 1,
       requestTimeoutMs: 5000
     })
+
+    const sessionId = await backend.startSession()
+    backend.pushAudio(sessionId, tone(500))
+    await expect(backend.endSession(sessionId)).rejects.toThrow(/no transcript/i)
+  })
+})
+
+/**
+ * The engine restarts on a new port after a crash (every spawn gets a fresh
+ * one), so the backend is only told where the engine is at the moment of each
+ * request. A session spanning a restart must follow it, and must not aim at
+ * an address when there is no engine behind one - that port is free for any
+ * other program on the machine to take, and the request carries the audio.
+ */
+describe('LitertBackend - the engine moves between requests', () => {
+  let fetchMock: ReturnType<typeof vi.fn>
+
+  beforeEach(() => {
+    fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  function makeBackend(getBaseUrl: () => string | null): LitertBackend {
+    return new LitertBackend({
+      getBaseUrl,
+      modelId: 'e2b',
+      partialIntervalMs: 100_000,
+      streamThrottleMs: 1,
+      requestTimeoutMs: 5000
+    })
+  }
+
+  it('sends each request to wherever the engine is now', async () => {
+    fetchMock.mockImplementation(async () => makeStreamingResponse(['Hello.'], 1))
+    let baseUrl: string | null = 'http://127.0.0.1:40001'
+    const backend = makeBackend(() => baseUrl)
+
+    await backend.cleanup('hello')
+    baseUrl = 'http://127.0.0.1:40002' // the engine crashed and came back on a new port
+    await backend.cleanup('hello again')
+
+    expect(fetchMock.mock.calls.map((c) => String(c[0]))).toEqual([
+      'http://127.0.0.1:40001/v1/chat/completions',
+      'http://127.0.0.1:40002/v1/chat/completions'
+    ])
+  })
+
+  it('sends the recogniser audio to the new address too', async () => {
+    fetchMock.mockImplementation(async () => makeTranscriptResponse('hello'))
+    let baseUrl: string | null = 'http://127.0.0.1:40001'
+    const backend = makeBackend(() => baseUrl)
+    const sessionId = await backend.startSession()
+    backend.pushAudio(sessionId, tone(500))
+
+    baseUrl = 'http://127.0.0.1:40002'
+    await backend.endSession(sessionId)
+
+    expect(fetchMock.mock.calls.map((c) => String(c[0]))).toEqual([
+      'http://127.0.0.1:40002/blurt/transcribe'
+    ])
+  })
+
+  it('sends nothing, and says why, while there is no engine', async () => {
+    const backend = makeBackend(() => null)
+
+    await expect(backend.cleanup('hello')).rejects.toThrow('The engine is not running.')
+
+    const sessionId = await backend.startSession()
+    backend.pushAudio(sessionId, tone(500))
+    await expect(backend.endSession(sessionId)).rejects.toThrow('The engine is not running.')
+
+    expect(fetchMock).not.toHaveBeenCalled()
+  })
+})
+
+describe('LitertBackend - a failed final pass is never silent', () => {
+  let fetchMock: ReturnType<typeof vi.fn>
+
+  beforeEach(() => {
+    fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    vi.mocked(log.error).mockClear()
+    vi.mocked(log.warn).mockClear()
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  function failing(status = 500, error = 'engine fell over'): Response {
+    return new Response(JSON.stringify({ error }), {
+      status,
+      headers: { 'content-type': 'application/json' }
+    })
+  }
+
+  function loggedLines(fn: typeof log.error | typeof log.warn): string[] {
+    return vi.mocked(fn).mock.calls.map((c) => String(c[0]))
+  }
+
+  it('rejects, and writes one log line naming the cause, when there is no live transcript to return', async () => {
+    fetchMock.mockImplementation(async () => failing(500, 'engine fell over'))
+    const backend = new LitertBackend({
+      getBaseUrl: () => 'http://test-sidecar',
+      modelId: 'e2b',
+      partialIntervalMs: 100_000,
+      requestTimeoutMs: 5000
+    })
     const errors: string[] = []
     backend.onError((_sid, err) => errors.push(err.message))
 
-    const sessionId = await backend.startSession({ sampleRate: 1000 })
+    const sessionId = await backend.startSession()
     backend.pushAudio(sessionId, tone(500))
-    await backend.endSession(sessionId)
+    await expect(backend.endSession(sessionId)).rejects.toThrow('engine fell over')
 
-    expect(errors.join(' ')).toMatch(/no transcript/i)
+    const lines = loggedLines(log.error).filter((l) => l.includes(sessionId))
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toContain('engine fell over')
+    expect(lines[0]).toContain('request_failed')
+    // Rejecting is the report; a second one on the event channel would show
+    // the same failure twice.
+    expect(errors).toEqual([])
+  })
+
+  it('returns the last live transcript, emits the error, and logs a warning, when there is one', async () => {
+    // The first request is a live tick that succeeds; everything after it
+    // - the final pass - fails.
+    fetchMock
+      .mockResolvedValueOnce(makeTranscriptResponse('hello there'))
+      .mockImplementation(async () => failing(500, 'engine fell over'))
+    const backend = new LitertBackend({
+      getBaseUrl: () => 'http://test-sidecar',
+      modelId: 'e2b',
+      partialIntervalMs: 50,
+      streamThrottleMs: 1,
+      requestTimeoutMs: 5000
+    })
+    const errors: Array<{ code: string; message: string }> = []
+    backend.onError((_sid, err) => errors.push(err))
+
+    const sessionId = await backend.startSession()
+    backend.pushAudio(sessionId, tone(60)) // fires the one tick that succeeds
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+    await new Promise((r) => setTimeout(r, 20)) // let its result land in lastTranscript
+
+    await expect(backend.endSession(sessionId)).resolves.toBe('hello there')
+
+    expect(errors).toHaveLength(1)
+    expect(errors[0]).toMatchObject({ code: 'request_failed' })
+    expect(errors[0].message).toContain('engine fell over')
+    const warnings = loggedLines(log.warn).filter((l) => l.includes(sessionId))
+    expect(warnings).toHaveLength(1)
+    expect(warnings[0]).toMatch(/final pass failed.*returning the live transcript/)
+  })
+
+  /**
+   * Past one segment the final pass streams a cumulative transcript per
+   * finished segment, so a failure on segment 3 of 5 leaves segments 1-2 as
+   * the pass's only output. That used to overwrite the live transcript and be
+   * returned as "the last live transcript" - most of a five-minute dictation
+   * dropped, and described as something it was not.
+   *
+   * 251_000ms of audio is five 60s segments.
+   */
+  describe('when the final pass is several segments and fails partway', () => {
+    function makeBackend(): LitertBackend {
+      return new LitertBackend({
+        getBaseUrl: () => 'http://test-sidecar',
+        modelId: 'e2b',
+        partialIntervalMs: 50,
+        minPartialIdleGapMs: 0,
+        streamThrottleMs: 1,
+        requestTimeoutMs: 5000
+      })
+    }
+
+    it('returns the live transcript when it covers more of the dictation, even if the partial final text is longer', async () => {
+      let call = 0
+      fetchMock.mockImplementation(async () => {
+        call++
+        if (call === 1) return makeTranscriptResponse('tick one')
+        if (call === 2) return makeTranscriptResponse('tick two')
+        // The final pass: two segments decode, the third fails.
+        if (call === 3) return makeTranscriptResponse('the quick brown fox jumps over the lazy dog')
+        if (call === 4) return makeTranscriptResponse('pack my box with five dozen liquor jugs')
+        return failing(500, 'engine fell over')
+      })
+      const backend = makeBackend()
+      const partials: string[] = []
+      backend.onPartialTranscript((_sid, text) => partials.push(text))
+      const errors: Array<{ code: string; message: string }> = []
+      backend.onError((_sid, err) => errors.push(err))
+
+      const sessionId = await backend.startSession()
+      backend.pushAudio(sessionId, tone(1000))
+      await vi.waitFor(() => expect(partials).toEqual(['tick one']))
+      backend.pushAudio(sessionId, tone(250_000)) // tick two covers the rest
+      await vi.waitFor(() => expect(partials).toHaveLength(2))
+      const live = partials[1]
+      expect(live).toContain('tick two')
+
+      const final = await backend.endSession(sessionId)
+
+      // The final pass got through two segments before call 5 failed...
+      expect(fetchMock).toHaveBeenCalledTimes(5)
+      expect(partials.at(-1)).toContain('liquor jugs')
+      // ...and that text is the longer of the two, but speaks for 119s of 251s.
+      expect(partials.at(-1)!.length).toBeGreaterThan(live.length)
+      expect(final).toBe(live)
+
+      expect(errors).toHaveLength(1)
+      expect(errors[0]).toMatchObject({ code: 'request_failed' })
+      const warnings = loggedLines(log.warn).filter((l) => l.includes(sessionId))
+      expect(warnings).toHaveLength(1)
+      expect(warnings[0]).toMatch(
+        /final pass failed \(request_failed\) - returning the live transcript \(\d+ chars, covers 251\.0s of 251\.0s\) because the partial final-pass transcript covers only 119\.2s/
+      )
+    })
+
+    it('returns the segments the final pass finished when the live ticks got less far', async () => {
+      let call = 0
+      fetchMock.mockImplementation(async () => {
+        call++
+        if (call === 1) return makeTranscriptResponse('early words')
+        // Tick two fails - the recogniser was struggling during the dictation.
+        if (call === 2) return failing(503, 'recogniser is busy')
+        if (call === 3) return makeTranscriptResponse('alpha bravo')
+        if (call === 4) return makeTranscriptResponse('charlie delta')
+        if (call === 5) return makeTranscriptResponse('echo foxtrot')
+        return failing(500, 'engine fell over')
+      })
+      const backend = makeBackend()
+      const partials: string[] = []
+      backend.onPartialTranscript((_sid, text) => partials.push(text))
+
+      const sessionId = await backend.startSession()
+      backend.pushAudio(sessionId, tone(600))
+      await vi.waitFor(() => expect(partials).toEqual(['early words']))
+      backend.pushAudio(sessionId, tone(250_400))
+
+      const final = await backend.endSession(sessionId)
+
+      expect(fetchMock).toHaveBeenCalledTimes(6)
+      expect(final).toBe('alpha bravo charlie delta echo foxtrot')
+      const warnings = loggedLines(log.warn).filter((l) => l.includes(sessionId))
+      expect(warnings).toHaveLength(1)
+      expect(warnings[0]).toMatch(
+        /returning the partial final-pass transcript \(\d+ chars, covers 178\.4s of 251\.0s\) because the live transcript covers only 0\.6s/
+      )
+    })
+
+    it('returns the finished segments, and says the live ticks had nothing, when no tick produced text', async () => {
+      let call = 0
+      fetchMock.mockImplementation(async () => {
+        call++
+        if (call === 1) return makeTranscriptResponse('alpha bravo')
+        if (call === 2) return makeTranscriptResponse('charlie delta')
+        if (call === 3) return makeTranscriptResponse('echo foxtrot')
+        return failing(500, 'engine fell over')
+      })
+      const backend = new LitertBackend({
+        getBaseUrl: () => 'http://test-sidecar',
+        modelId: 'e2b',
+        partialIntervalMs: 10_000_000, // no ticks: every request is the final pass
+        streamThrottleMs: 1,
+        requestTimeoutMs: 5000
+      })
+
+      const sessionId = await backend.startSession()
+      backend.pushAudio(sessionId, tone(250_000))
+
+      await expect(backend.endSession(sessionId)).resolves.toBe(
+        'alpha bravo charlie delta echo foxtrot'
+      )
+      const warnings = loggedLines(log.warn).filter((l) => l.includes(sessionId))
+      expect(warnings).toHaveLength(1)
+      expect(warnings[0]).toMatch(
+        /returning the partial final-pass transcript.*the live ticks had produced no text/
+      )
+    })
+
+    it('rejects when the first segment fails and no tick produced text', async () => {
+      fetchMock.mockImplementation(async () => failing(500, 'engine fell over'))
+      const backend = new LitertBackend({
+        getBaseUrl: () => 'http://test-sidecar',
+        modelId: 'e2b',
+        partialIntervalMs: 10_000_000,
+        requestTimeoutMs: 5000
+      })
+
+      const sessionId = await backend.startSession()
+      backend.pushAudio(sessionId, tone(250_000))
+
+      await expect(backend.endSession(sessionId)).rejects.toThrow('engine fell over')
+      expect(fetchMock).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  /**
+   * Observed on real hardware: a 103s dictation whose final pass failed
+   * resolved with "Uh..." - the one live tick that ever decoded, covering
+   * 0.8s. It was cleaned up, saved, and pasted at the cursor as the whole
+   * dictation, with only a warn line to say otherwise. A fallback that
+   * covers a sliver of the audio is not a degraded result, it is a wrong one.
+   */
+  describe('when the best fallback covers too little of the dictation', () => {
+    function makeBackend(): LitertBackend {
+      return new LitertBackend({
+        getBaseUrl: () => 'http://test-sidecar',
+        modelId: 'e2b',
+        partialIntervalMs: 50,
+        minPartialIdleGapMs: 0,
+        streamThrottleMs: 1,
+        requestTimeoutMs: 5000
+      })
+    }
+
+    let lastSessionId = ''
+
+    /**
+     * One tick decodes `firstMs` of audio to `text`; the next tick and the
+     * final pass then fail.
+     */
+    async function dictate(
+      backend: LitertBackend,
+      text: string,
+      firstMs: number,
+      totalMs: number
+    ): Promise<string> {
+      let call = 0
+      fetchMock.mockImplementation(async () => {
+        call++
+        return call === 1 ? makeTranscriptResponse(text) : failing(500, 'engine fell over')
+      })
+      const partials: string[] = []
+      backend.onPartialTranscript((_sid, t) => partials.push(t))
+      const sessionId = await backend.startSession()
+      backend.pushAudio(sessionId, tone(firstMs))
+      await vi.waitFor(() => expect(partials).toEqual([text]))
+      await new Promise((r) => setTimeout(r, 20)) // let it land in lastTranscript
+      backend.pushAudio(sessionId, tone(totalMs - firstMs)) // its tick fails
+      await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
+      lastSessionId = sessionId
+      return backend.endSession(sessionId)
+    }
+
+    it('rejects with the cause rather than resolve a 0.8s scrap of a 103s dictation', async () => {
+      const backend = makeBackend()
+      const errors: unknown[] = []
+      backend.onError((_sid, err) => errors.push(err))
+
+      await expect(dictate(backend, 'Uh...', 800, 103_000)).rejects.toThrow('engine fell over')
+
+      // One line, at error level, saying which case applied - and the
+      // rejection is the report, so the final pass emits nothing beside it.
+      // (The one error here is the second tick's, during recording.)
+      const lines = loggedLines(log.error).filter((l) => l.includes(lastSessionId))
+      const final = lines.filter((l) => l.includes('final transcription failed'))
+      expect(final).toHaveLength(1)
+      expect(final[0]).toMatch(/the live transcript, covers only 0\.8s of 103\.0s \(under 50%\)/)
+      expect(loggedLines(log.warn).filter((l) => l.includes('returning the'))).toEqual([])
+      expect(errors).toHaveLength(1)
+    })
+
+    it('names the partial final pass when that was the better of the two', async () => {
+      let call = 0
+      fetchMock.mockImplementation(async () => {
+        call++
+        // A first segment (60s of a 251s dictation) decodes, the second fails.
+        return call === 1 ? makeTranscriptResponse('alpha bravo') : failing(500, 'engine fell over')
+      })
+      const backend = new LitertBackend({
+        getBaseUrl: () => 'http://test-sidecar',
+        modelId: 'e2b',
+        partialIntervalMs: 10_000_000, // no ticks: every request is the final pass
+        streamThrottleMs: 1,
+        requestTimeoutMs: 5000
+      })
+
+      const sessionId = await backend.startSession()
+      backend.pushAudio(sessionId, tone(250_000))
+
+      await expect(backend.endSession(sessionId)).rejects.toThrow('engine fell over')
+      const lines = loggedLines(log.error).filter((l) => l.includes(sessionId))
+      expect(lines).toHaveLength(1)
+      expect(lines[0]).toMatch(/the partial final-pass transcript, covers only 60\.0s of 250\.0s/)
+    })
+
+    it('still returns a fallback that covers exactly half', async () => {
+      const backend = makeBackend()
+      await expect(dictate(backend, 'first half', 500, 1000)).resolves.toBe('first half')
+    })
+
+    it('rejects a fallback one sample under half', async () => {
+      const backend = makeBackend()
+      await expect(dictate(backend, 'nearly half', 499, 1000)).rejects.toThrow('engine fell over')
+    })
+  })
+
+  /**
+   * The overlay marks a result incomplete when a session error arrives while
+   * `endSession` is running (see useOverlayPushToTalk). A tick that was
+   * already in flight when it was called, and fails, is not that: the final
+   * pass replaces it, and succeeds.
+   */
+  it('logs but does not announce a tick that fails after endSession was called, when the final pass succeeds', async () => {
+    let call = 0
+    fetchMock.mockImplementation(async () => {
+      call++
+      if (call > 1) return makeTranscriptResponse('hello there')
+      const encoder = new TextEncoder()
+      return new Response(
+        new ReadableStream({
+          async start(controller) {
+            await new Promise((r) => setTimeout(r, 80))
+            controller.enqueue(encoder.encode(JSON.stringify({ error: 'recogniser hiccup' })))
+            controller.close()
+          }
+        }),
+        { status: 503, headers: { 'content-type': 'application/json' } }
+      )
+    })
+    const backend = new LitertBackend({
+      getBaseUrl: () => 'http://test-sidecar',
+      modelId: 'e2b',
+      partialIntervalMs: 50,
+      streamThrottleMs: 1,
+      requestTimeoutMs: 5000
+    })
+    const errors: unknown[] = []
+    backend.onError((_sid, err) => errors.push(err))
+
+    const sessionId = await backend.startSession()
+    backend.pushAudio(sessionId, tone(60)) // the tick that is about to fail
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+
+    await expect(backend.endSession(sessionId)).resolves.toBe('hello there')
+
+    expect(errors).toEqual([])
+    const lines = loggedLines(log.error).filter((l) => l.includes(sessionId))
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toContain('recogniser hiccup')
+  })
+
+  it('still announces a tick failure during recording', async () => {
+    fetchMock.mockImplementation(async () => failing(503, 'recogniser is down'))
+    const backend = new LitertBackend({
+      getBaseUrl: () => 'http://test-sidecar',
+      modelId: 'e2b',
+      partialIntervalMs: 50,
+      streamThrottleMs: 1,
+      requestTimeoutMs: 5000
+    })
+    const errors: unknown[] = []
+    backend.onError((_sid, err) => errors.push(err))
+
+    const sessionId = await backend.startSession()
+    backend.pushAudio(sessionId, tone(60))
+
+    await vi.waitFor(() => expect(errors).toHaveLength(1))
+  })
+
+  it('logs a repeating tick failure once per session while still emitting every one', async () => {
+    fetchMock.mockImplementation(async () => failing(503, 'recogniser is down'))
+    const backend = new LitertBackend({
+      getBaseUrl: () => 'http://test-sidecar',
+      modelId: 'e2b',
+      partialIntervalMs: 50,
+      minPartialIdleGapMs: 0,
+      requestTimeoutMs: 5000
+    })
+    let emitted = 0
+    backend.onError(() => emitted++)
+
+    const sessionId = await backend.startSession()
+    // A tick per push, each failing: the shape of a recogniser that is down
+    // for the whole dictation.
+    for (let i = 0; i < 4; i++) {
+      backend.pushAudio(sessionId, tone(60))
+      await vi.waitFor(() => expect(emitted).toBe(i + 1))
+    }
+
+    const lines = loggedLines(log.error).filter((l) => l.includes(sessionId))
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toContain('recogniser is down')
+  })
+
+  it('logs a different tick failure in the same session separately', async () => {
+    fetchMock
+      .mockImplementationOnce(async () => failing(503, 'recogniser is down'))
+      .mockImplementation(async () => failing(500, 'out of memory'))
+    const backend = new LitertBackend({
+      getBaseUrl: () => 'http://test-sidecar',
+      modelId: 'e2b',
+      partialIntervalMs: 50,
+      minPartialIdleGapMs: 0,
+      requestTimeoutMs: 5000
+    })
+    let emitted = 0
+    backend.onError(() => emitted++)
+
+    const sessionId = await backend.startSession()
+    for (let i = 0; i < 3; i++) {
+      backend.pushAudio(sessionId, tone(60))
+      await vi.waitFor(() => expect(emitted).toBe(i + 1))
+    }
+
+    const lines = loggedLines(log.error).filter((l) => l.includes(sessionId))
+    expect(lines).toHaveLength(2)
+  })
+})
+
+/**
+ * A response whose body streams `tokens` `delayMs` apart and, unlike the
+ * plain helper above, errors out when the request's AbortSignal fires - the
+ * behaviour of a real fetch body, and the only reason a timeout test means
+ * anything: a fake that ignores the signal passes whether or not the code
+ * ever aborted.
+ */
+function makeAbortableStreamingResponse(
+  tokens: string[],
+  delayMs: number,
+  signal: AbortSignal,
+  opts: { hangAfter?: boolean } = {}
+): Response {
+  const encoder = new TextEncoder()
+  let i = 0
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      signal.addEventListener('abort', () =>
+        controller.error(new DOMException('The operation was aborted.', 'AbortError'))
+      )
+    },
+    async pull(controller) {
+      if (i < tokens.length) {
+        await new Promise((r) => setTimeout(r, delayMs))
+        if (signal.aborted) return
+        controller.enqueue(encoder.encode(sseChunk(tokens[i])))
+        i++
+      } else if (opts.hangAfter) {
+        await new Promise(() => {}) // never resolves; only the abort ends it
+      } else {
+        controller.enqueue(encoder.encode('data: [DONE]\n\n'))
+        controller.close()
+      }
+    }
+  })
+  return new Response(stream, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+}
+
+describe('LitertBackend - request timeout bounds silence, not the whole response', () => {
+  let fetchMock: ReturnType<typeof vi.fn>
+
+  beforeEach(() => {
+    fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  /**
+   * On CPU a long cleanup streams for far longer than the timeout while the
+   * server is demonstrably still producing. Here the whole reply takes ~360ms
+   * against a 150ms timeout, with no gap between tokens longer than 60ms.
+   */
+  it('lets a reply that outlasts the timeout finish while chunks keep arriving', async () => {
+    fetchMock.mockImplementation(async (_url: string, init: RequestInit) =>
+      makeAbortableStreamingResponse(['a', 'b', 'c', 'd', 'e', 'f'], 60, init.signal as AbortSignal)
+    )
+    const backend = new LitertBackend({
+      getBaseUrl: () => 'http://test-sidecar',
+      modelId: 'e2b',
+      streamThrottleMs: 1,
+      requestTimeoutMs: 150
+    })
+
+    await expect(backend.cleanup('some text')).resolves.toBe('abcdef')
+  })
+
+  it('times out a stream that goes quiet partway, as a timeout rather than an unknown error', async () => {
+    fetchMock.mockImplementation(async (_url: string, init: RequestInit) =>
+      makeAbortableStreamingResponse(['a', 'b'], 10, init.signal as AbortSignal, {
+        hangAfter: true
+      })
+    )
+    const backend = new LitertBackend({
+      getBaseUrl: () => 'http://test-sidecar',
+      modelId: 'e2b',
+      streamThrottleMs: 1,
+      requestTimeoutMs: 100
+    })
+
+    const err = await backend.cleanup('some text').catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(Error)
+    expect((err as Error).constructor.name).toBe('TimeoutBackendError')
+    expect((err as Error).message).toMatch(/timed out/)
+  })
+
+  it('still times out a request that never produces a first byte', async () => {
+    fetchMock.mockImplementation(async (_url: string, init: RequestInit) => {
+      const signal = init.signal as AbortSignal
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () =>
+          reject(new DOMException('The operation was aborted.', 'AbortError'))
+        )
+      })
+    })
+    const backend = new LitertBackend({
+      getBaseUrl: () => 'http://test-sidecar',
+      modelId: 'e2b',
+      requestTimeoutMs: 80
+    })
+
+    const err = await backend.cleanup('some text').catch((e: unknown) => e)
+    expect((err as Error).constructor.name).toBe('TimeoutBackendError')
+  })
+
+  it('reports an abort while the transcript body is arriving as a timeout, not a missing transcript', async () => {
+    fetchMock.mockImplementation(async (_url: string, init: RequestInit) => {
+      const signal = init.signal as AbortSignal
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          signal.addEventListener('abort', () =>
+            controller.error(new DOMException('The operation was aborted.', 'AbortError'))
+          )
+        }
+      })
+      return new Response(stream, {
+        status: 200,
+        headers: { 'content-type': 'application/json' }
+      })
+    })
+    const backend = new LitertBackend({
+      getBaseUrl: () => 'http://test-sidecar',
+      modelId: 'e2b',
+      partialIntervalMs: 100_000,
+      requestTimeoutMs: 80
+    })
+
+    const sessionId = await backend.startSession()
+    backend.pushAudio(sessionId, tone(500))
+    await expect(backend.endSession(sessionId)).rejects.toThrow(/Speech recognition timed out/)
+  })
+
+  it('does not let a failed stream emit progress after the failure', async () => {
+    // Two quick chunks - the second lands inside the throttle window and
+    // schedules a trailing emit - then the connection drops.
+    fetchMock.mockImplementation(async () => {
+      const encoder = new TextEncoder()
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(encoder.encode(sseChunk('a')))
+          controller.enqueue(encoder.encode(sseChunk('b')))
+          setTimeout(() => controller.error(new TypeError('terminated')), 20)
+        }
+      })
+      return new Response(stream, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' }
+      })
+    })
+    const backend = new LitertBackend({
+      getBaseUrl: () => 'http://test-sidecar',
+      modelId: 'e2b',
+      streamThrottleMs: 150,
+      requestTimeoutMs: 5000
+    })
+    const progress: string[] = []
+    backend.onTextStreamProgress((_op, text) => progress.push(text))
+
+    await expect(backend.cleanup('some text', 'op-1')).rejects.toThrow()
+    const seenAtFailure = progress.length
+
+    await new Promise((r) => setTimeout(r, 250))
+    expect(progress).toHaveLength(seenAtFailure)
   })
 })
 
@@ -1077,6 +1737,157 @@ describe('LitertBackend - transcription goes to the recogniser, not the LLM', ()
  * together. Pinned here so a later change to one of them has to be
  * deliberate.
  */
+/**
+ * The recogniser loads on its first request (see resources/asr.py), ~5s on
+ * the RTX 3060. Left to the first dictation, speech starting at 2.6s got its
+ * first partial at 6.7s - so warmup makes that first request itself, with
+ * silence, as soon as the backend is up.
+ */
+describe('LitertBackend - warmup loads the recogniser, not just the chat model', () => {
+  let fetchMock: ReturnType<typeof vi.fn>
+
+  beforeEach(() => {
+    fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    vi.mocked(log.info).mockClear()
+    vi.mocked(log.warn).mockClear()
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  function makeBackend(): LitertBackend {
+    return new LitertBackend({
+      getBaseUrl: () => 'http://test-sidecar',
+      modelId: 'e2b',
+      partialIntervalMs: 100_000,
+      streamThrottleMs: 1,
+      requestTimeoutMs: 5000
+    })
+  }
+
+  function urlOf(call: unknown[]): string {
+    return String(call[0])
+  }
+
+  function answerEverything(): void {
+    fetchMock.mockImplementation(async (url: unknown) =>
+      String(url).endsWith('/blurt/transcribe')
+        ? makeTranscriptResponse('')
+        : makeStreamingResponse(['ok'], 1)
+    )
+  }
+
+  function logged(fn: typeof log.info | typeof log.warn): string[] {
+    return vi.mocked(fn).mock.calls.map((c) => String(c[0]))
+  }
+
+  it('sends half a second of 16 kHz silence to the transcription route, ahead of the chat warmup', async () => {
+    answerEverything()
+
+    await makeBackend().warmup()
+
+    expect(fetchMock.mock.calls.map(urlOf)).toEqual([
+      'http://test-sidecar/blurt/transcribe',
+      'http://test-sidecar/v1/chat/completions'
+    ])
+    const call = fetchMock.mock.calls[0]
+    expect(audioMsFromFetchCall(call)).toBe(500)
+    // Encoded as every real request is: a PCM16 WAV in base64, all silence.
+    const wav = Buffer.from(
+      (JSON.parse((call[1] as RequestInit).body as string) as { wav: string }).wav,
+      'base64'
+    )
+    expect(wav.subarray(0, 4).toString()).toBe('RIFF')
+    expect(wav.readUInt32LE(24)).toBe(16000)
+    expect(wav.subarray(44).every((byte) => byte === 0)).toBe(true)
+  })
+
+  it('writes one line saying how long the recogniser took', async () => {
+    answerEverything()
+
+    await makeBackend().warmup()
+
+    const lines = logged(log.info).filter((l) => l.includes('recognizer warmup'))
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toMatch(/recognizer warmup ok in \d+ms$/)
+    expect(logged(log.warn).filter((l) => l.includes('recognizer warmup'))).toEqual([])
+  })
+
+  it('logs the reason and resolves when the recogniser fails, and still warms the chat model', async () => {
+    fetchMock.mockImplementation(async (url: unknown) =>
+      String(url).endsWith('/blurt/transcribe')
+        ? new Response(
+            JSON.stringify({ error: 'The speech recognition model is not installed.' }),
+            {
+              status: 503,
+              headers: { 'content-type': 'application/json' }
+            }
+          )
+        : makeStreamingResponse(['ok'], 1)
+    )
+
+    await expect(makeBackend().warmup()).resolves.toBeUndefined()
+
+    const lines = logged(log.warn).filter((l) => l.includes('recognizer warmup'))
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toMatch(/recognizer warmup failed after \d+ms: .*not installed/)
+    expect(logged(log.info).filter((l) => l.includes('recognizer warmup ok'))).toEqual([])
+    expect(fetchMock.mock.calls.map(urlOf)).toContain('http://test-sidecar/v1/chat/completions')
+  })
+
+  it('logs and resolves when the sidecar cannot be reached at all', async () => {
+    fetchMock.mockRejectedValue(new TypeError('fetch failed'))
+
+    await expect(makeBackend().warmup()).resolves.toBeUndefined()
+
+    expect(logged(log.warn).some((l) => /recognizer warmup failed.*fetch failed/.test(l))).toBe(
+      true
+    )
+  })
+
+  /**
+   * Requests are serialised, so a dictation started while the recogniser is
+   * still loading waits for it - and must then run, not fail or be dropped.
+   * It also goes ahead of the chat warmup, which is only awaited once the
+   * recogniser's has finished.
+   */
+  it('lets a dictation started during warmup wait its turn and still work', async () => {
+    let finishLoad: () => void = () => {}
+    let transcribes = 0
+    fetchMock.mockImplementation(async (url: unknown) => {
+      if (!String(url).endsWith('/blurt/transcribe')) return makeStreamingResponse(['ok'], 1)
+      transcribes++
+      if (transcribes === 1) {
+        await new Promise<void>((resolve) => (finishLoad = resolve))
+        return makeTranscriptResponse('')
+      }
+      return makeTranscriptResponse('hello there')
+    })
+    const backend = makeBackend()
+
+    const warming = backend.warmup()
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1))
+    const sessionId = await backend.startSession()
+    backend.pushAudio(sessionId, tone(500))
+    const ending = backend.endSession(sessionId)
+    await new Promise((r) => setTimeout(r, 30))
+    // Still loading: the dictation's request has not been sent past it.
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+
+    finishLoad()
+
+    await expect(ending).resolves.toBe('hello there')
+    await warming
+    expect(fetchMock.mock.calls.map(urlOf)).toEqual([
+      'http://test-sidecar/blurt/transcribe',
+      'http://test-sidecar/blurt/transcribe',
+      'http://test-sidecar/v1/chat/completions'
+    ])
+  })
+})
+
 describe('live transcript cadence constants', () => {
   it('keeps the commit boundary advancing (window must exceed its overlap)', () => {
     // windowStart reaches back `overlap` ms into already-committed audio, so

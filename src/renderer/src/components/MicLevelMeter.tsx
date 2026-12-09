@@ -5,16 +5,9 @@ export interface MicLevelMeterProps {
   level: number
 }
 
-/**
- * Small live bar meter driven by the RMS of the PCM chunks already flowing
- * through useAudioCapture - gives the user an at-a-glance signal that the
- * mic is actually delivering audio (as opposed to the silent/empty buffer
- * that causes LitertBackend to hallucinate a transcript - see its
- * 'no_audio' guard).
- */
+/** Live bar meter from the RMS of the PCM chunks in useAudioCapture: shows the mic is delivering audio, not the silent buffer that makes LitertBackend hallucinate (see its 'no_audio' guard). */
 export function MicLevelMeter({ level }: MicLevelMeterProps): React.JSX.Element {
-  // Boost visually - typical speech RMS is a small fraction of full scale,
-  // so a raw 1:1 mapping would look flat even with a healthy signal.
+  // Boosted: speech RMS is a small fraction of full scale, so 1:1 would look flat.
   const pct = Math.max(2, Math.min(100, level * 100 * 5))
   return (
     <div

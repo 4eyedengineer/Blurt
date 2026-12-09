@@ -8,6 +8,7 @@ import {
   describeCopiedOnlyMessage,
   describePasteFailure,
   getInjectPasteExecOptions,
+  PASTE_SETTLE_MS,
   type ClipboardLike
 } from './paste'
 
@@ -184,6 +185,35 @@ describe('copyAndPaste', () => {
       pasted: false,
       message: 'Copied. Press Cmd+V to paste.'
     })
+  })
+
+  // Electron 44 made clipboard.writeText asynchronous. The paste keystroke reads
+  // the clipboard, so it must not fire until the write has actually landed.
+  it('does not inject the paste until an asynchronous clipboard write has committed', async () => {
+    let commit: () => void = () => {}
+    const clipboard: ClipboardLike = {
+      writeText: () => new Promise<void>((resolve) => (commit = resolve))
+    }
+    const injectPaste = vi.fn().mockResolvedValue(undefined)
+    const pending = copyAndPaste(clipboard, 'hello', true, injectPaste)
+    // Comfortably past the settle delay: only the unresolved write can be holding it back.
+    await new Promise((resolve) => setTimeout(resolve, PASTE_SETTLE_MS + 50))
+    expect(injectPaste).not.toHaveBeenCalled()
+    commit()
+    const outcome = await pending
+    expect(injectPaste).toHaveBeenCalledTimes(1)
+    expect(outcome).toEqual({ copied: true, pasted: true, message: 'Copied and pasted.' })
+  })
+
+  it('rejects, without injecting, when the clipboard write fails', async () => {
+    const clipboard: ClipboardLike = {
+      writeText: () => Promise.reject(new Error('clipboard busy'))
+    }
+    const injectPaste = vi.fn().mockResolvedValue(undefined)
+    await expect(copyAndPaste(clipboard, 'hello', true, injectPaste)).rejects.toThrow(
+      'clipboard busy'
+    )
+    expect(injectPaste).not.toHaveBeenCalled()
   })
 
   it('reports pasted:true when injection succeeds', async () => {

@@ -1,11 +1,7 @@
 /**
- * Model catalog + download-manager types, shared between the main-process
- * `ModelManager` (src/main/backend/modelManager.ts) and the renderer's
- * Settings screen. The actual `.litertlm` filename inside each HuggingFace
- * repo is NOT hardcoded here - it's resolved at download time via the HF
- * API, since repo maintainers can rename files across releases. What *is*
- * stable enough to hardcode is which repo backs each `ModelId` and a rough
- * size estimate for the download-size hint shown before a download starts.
+ * Model catalog and download types shared by ModelManager and Settings. The `.litertlm`
+ * filename is resolved from the HuggingFace API at download time (maintainers rename files);
+ * only the repo and an approximate size are hardcoded.
  */
 import type { ModelId } from './types'
 
@@ -15,15 +11,11 @@ export interface ModelCatalogEntry {
   /** ungated HuggingFace repo id, e.g. "litert-community/gemma-4-E2B-it-litert-lm". */
   repo: string
   /**
-   * The model ID `litert-lm import <file> <alias>` registers this model
-   * under, and therefore the exact string that must be sent as the `model`
-   * field on every `/v1/chat/completions` request (verified empirically
-   * against a real `litert-lm serve`). This is NOT the same as our internal
-   * `ModelId` - the server has no idea what "gemma-4-e2b" means, only
-   * whatever alias it was imported as.
+   * Directory name under `models/` holding the file, and the exact `model` field sent on every
+   * `/v1/chat/completions` request. Not our `ModelId`: the server doesn't know that.
    */
   alias: string
-  /** Rough download size, for UI display before the real size is resolved. */
+  /** Rough size for the pre-download hint. */
   approxSizeBytes: number
 }
 
@@ -58,16 +50,18 @@ export function getCatalogEntry(id: ModelId): ModelCatalogEntry {
 }
 
 export type ModelDownloadState =
-  'idle' | 'resolving' | 'downloading' | 'importing' | 'done' | 'error' | 'cancelled'
+  'idle' | 'resolving' | 'downloading' | 'done' | 'error' | 'cancelled'
 
 export interface ModelDownloadProgress {
   modelId: ModelId
   state: ModelDownloadState
-  /** Bytes received so far (this download attempt; resumes start back at 0 today - see modelManager.ts). */
+  /** Bytes received so far, including what an earlier attempt wrote when resuming. */
   receivedBytes: number
-  /** Total bytes if known (resolved from the HF API or the response's Content-Length). */
+  /** Total bytes if known (the response's Content-Length). */
   totalBytes: number | null
   error?: string
+  /** The precise text behind `error` when that is a short rewording; hover text, like `BackendStatus.detail`. */
+  detail?: string
 }
 
 export interface InstalledModelInfo {

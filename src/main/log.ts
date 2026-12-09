@@ -2,14 +2,9 @@ import { appendFileSync, existsSync, mkdirSync, statSync, writeFileSync } from '
 import { join } from 'path'
 
 /**
- * Tiny structured logger for the main process. Appends one-line, greppable
- * entries to `userData/logs/main.log`; truncates the file once it exceeds
- * MAX_BYTES rather than growing forever. Mirrors to console in dev so
- * `npm run dev` output still shows everything.
- *
- * Must call `initLog` once (in src/main/index.ts) before any log line is
- * expected to reach disk - calls made before that only reach console (dev)
- * or nowhere (prod), which is fine since nothing logs that early.
+ * Main-process logger: one-line entries appended to `userData/logs/main.log`,
+ * truncated past MAX_BYTES, mirrored to console in dev. Lines logged before
+ * `initLog` don't reach disk.
  */
 const MAX_BYTES = 5 * 1024 * 1024
 

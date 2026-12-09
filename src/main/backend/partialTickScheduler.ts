@@ -1,24 +1,8 @@
 /**
- * Pure decision logic for when `LitertBackend.pushAudio` is allowed to fire
- * the next partial-transcription tick - factored out of `litertBackend.ts`
- * so the scheduling rule (and its regression history) is independently
- * unit-testable with an injectable clock, no fake session/fetch plumbing
- * needed.
- *
- * Background (the "spiral" finding): the original guard only checked "has
- * enough new audio arrived since the last tick *launched*, and is no tick
- * currently in flight" - `msSinceLastPartial`
- * kept accruing for the whole duration a tick was in flight, so the instant
- * a slow tick completed, the very next `pushAudio` call would already be
- * over threshold and launch immediately, back-to-back, with zero breathing
- * room. Rolling-window partial ticks (see `DEFAULT_PARTIAL_WINDOW_MS` in
- * litertBackend.ts) already bound the *cost* of each tick regardless of
- * session length, but on genuinely slow (CPU-only) hardware a tick can still
- * take longer than `intervalMs`, so back-to-back launches with no gap would
- * still peg the CPU and starve everything else running on the machine.
- * `minIdleGapMs` enforces a minimum real-world idle gap after a tick
- * *completes* before the next one is allowed to launch, so slow hardware
- * degrades to a slower (but stable) cadence instead of a growing backlog.
+ * The rule for when `LitertBackend.pushAudio` may fire the next partial tick, factored out so it is
+ * unit-testable with an injectable clock. `msSinceSnapshot` keeps accruing while a tick is in
+ * flight, so without `minIdleGapMs` a slow tick would be followed at once by another; counting the
+ * gap from a tick's completion makes slow hardware settle at a slower, stable cadence.
  */
 export interface PartialTickGateState {
   /** ms of new audio that has arrived since the currently-in-flight (or most recently completed) tick took its buffer snapshot. */

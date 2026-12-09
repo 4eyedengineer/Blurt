@@ -2,11 +2,12 @@ import { ipcMain } from 'electron'
 import { IPC } from '../../shared/ipc-channels'
 import type { PushToTalkSettings, Settings } from '../../shared/types'
 import type { SettingsStore } from '../store/settingsStore'
+import { log } from '../log'
+import { persist } from './persist'
+import { parseSettingsPatch } from './settingsPatch'
 
 function backendRelevantFieldsChanged(prev: Settings, next: Settings): boolean {
-  return (
-    prev.modelId !== next.modelId || JSON.stringify(prev.sidecar) !== JSON.stringify(next.sidecar)
-  )
+  return prev.modelId !== next.modelId
 }
 
 function pushToTalkSettingsChanged(prev: Settings, next: Settings): boolean {
@@ -16,16 +17,24 @@ function pushToTalkSettingsChanged(prev: Settings, next: Settings): boolean {
 export function registerSettingsIpc(
   settingsStore: SettingsStore,
   applyHotkey: (accelerator: string) => boolean,
-  /** Called (fire-and-forget from the caller's perspective) whenever a settings update touches backend/model/sidecar fields, so the active InferenceBackend can be hot-swapped. */
+  /** Called when an update touches the model, so the backend can be rebuilt. */
   onBackendSettingsChanged: () => void,
-  /** Called whenever a settings update touches `pushToTalk`, so PushToTalkController can start/stop its OS-level hook or switch keys. */
+  /** Called when an update touches `pushToTalk`. */
   onPushToTalkSettingsChanged: (settings: PushToTalkSettings) => void
 ): void {
   ipcMain.handle(IPC.settings.get, () => settingsStore.get())
 
-  ipcMain.handle(IPC.settings.update, (_event, patch: Partial<Settings>) => {
+  ipcMain.handle(IPC.settings.update, (_event, patch: unknown) => {
+    let clean: Partial<Settings>
+    try {
+      clean = parseSettingsPatch(patch)
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err)
+      log.error(`settings: rejected update - ${reason}`)
+      throw new Error(`Invalid settings update: ${reason}`)
+    }
     const prev = settingsStore.get()
-    const next = settingsStore.update(patch)
+    const next = persist('settings.update', () => settingsStore.update(clean))
     if (backendRelevantFieldsChanged(prev, next)) {
       onBackendSettingsChanged()
     }
@@ -35,19 +44,17 @@ export function registerSettingsIpc(
     return next
   })
 
-  ipcMain.handle(IPC.settings.addVocabularyWord, (_event, word: string) =>
-    settingsStore.addVocabularyWord(word)
-  )
-
-  ipcMain.handle(IPC.settings.removeVocabularyWord, (_event, word: string) =>
-    settingsStore.removeVocabularyWord(word)
-  )
-
   ipcMain.handle(IPC.settings.updateHotkey, (_event, accelerator: string) => {
-    const ok = applyHotkey(accelerator)
-    if (ok) {
-      settingsStore.update({ hotkey: accelerator })
+    const previous = settingsStore.get().hotkey
+    // A failed registration keeps the previous binding, so there is nothing to undo.
+    if (!applyHotkey(accelerator)) return { ok: false }
+    try {
+      persist('settings.updateHotkey', () => settingsStore.update({ hotkey: accelerator }))
+    } catch (err) {
+      // Restore the binding so the live hotkey matches what Settings still says.
+      applyHotkey(previous)
+      throw err
     }
-    return { ok }
+    return { ok: true }
   })
 }

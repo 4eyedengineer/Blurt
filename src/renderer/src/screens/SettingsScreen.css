@@ -219,6 +219,17 @@
   color: var(--color-danger);
 }
 
+/* Stays in view while the screen scrolls; opaque so nothing shows through it. */
+.settings-screen__save-error {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--color-surface-raised);
+  border-left: 2px solid var(--color-danger);
+  border-radius: var(--radius-sm);
+  padding: 8px 12px;
+}
+
 .settings-screen__model-row {
   display: flex;
   align-items: center;
@@ -301,33 +312,6 @@
   font-size: 12px;
   color: var(--color-text-muted);
   margin-top: 4px;
-}
-
-.settings-screen__advanced summary {
-  font-size: 15px;
-  font-weight: 600;
-  cursor: pointer;
-  list-style: none;
-}
-
-.settings-screen__advanced summary::-webkit-details-marker {
-  display: none;
-}
-
-.settings-screen__advanced summary::before {
-  content: '▸';
-  display: inline-block;
-  margin-right: 6px;
-  font-size: 11px;
-  color: var(--color-text-faint);
-}
-
-.settings-screen__advanced[open] summary::before {
-  content: '▾';
-}
-
-.settings-screen__advanced[open] summary {
-  margin-bottom: 4px;
 }
 
 .settings-screen__logs-link {

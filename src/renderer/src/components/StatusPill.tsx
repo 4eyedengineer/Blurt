@@ -15,11 +15,12 @@ function acceleratorSuffix(status: BackendStatus): string {
 }
 
 export function StatusPill({ status }: { status: BackendStatus }): React.JSX.Element {
-  const label = `${LABELS[status.state]}${acceleratorSuffix(status)}`
-  // The engine's own words on hover, the short reason otherwise. This is the
-  // one place `detail` is reachable from the UI at all - everywhere else
-  // shows `message` (see BackendStatus), so a hover is the escape hatch for
-  // anyone actually debugging rather than something every user is shown.
+  // While starting, the engine's progress line (e.g. the speech-model download percentage) is the truthful label.
+  const label =
+    status.state === 'starting' && status.message
+      ? status.message
+      : `${LABELS[status.state]}${acceleratorSuffix(status)}`
+  // The engine's own words on hover: the only place `detail` reaches the UI (elsewhere shows `message`), for debugging.
   const title = status.detail ?? status.message ?? label
   return (
     <div className={`status-pill status-pill--${status.state}`} title={title}>

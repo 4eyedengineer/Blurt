@@ -1,6 +1,4 @@
-// Stats live in @shared/stats so the main process computes them identically
-// for overlay dictations - re-exported here since the renderer has always
-// imported them from this module.
+// Re-exported from @shared/stats, which main also uses so overlay dictations compute identical stats.
 export { computeStats, countWords, type SessionStats } from '@shared/stats'
 
 export function formatDuration(durationMs: number): string {

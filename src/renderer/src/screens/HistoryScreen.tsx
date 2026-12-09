@@ -1,10 +1,14 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { DictationEntry } from '@shared/types'
 import { formatTimestamp } from '../lib/format'
 import { copyToClipboard } from '../lib/clipboard'
+import { errorMessage } from '../lib/errorMessage'
 import { bestText, canRevertToCleaned } from '../lib/historyEntry'
 import { CopyIcon, SearchIcon, TrashIcon } from '../components/Icons'
 import './HistoryScreen.css'
+
+/** How long a failed write stays on screen if nothing succeeds first. */
+const ERROR_MS = 6000
 
 interface HistoryScreenProps {
   onOpenEntry: (entry: DictationEntry) => void
@@ -28,17 +32,49 @@ export function HistoryScreen({ onOpenEntry }: HistoryScreenProps): React.JSX.El
     return () => clearTimeout(handle)
   }, [query, refresh])
 
-  // Push-to-talk dictations are written by the main process, not this
-  // window - without this, a dictation made while the History screen is
-  // open wouldn't appear until the user navigated away and back.
+  // Push-to-talk dictations are written by the main process, so refresh when history changes under an open screen.
   useEffect(() => {
     return window.api.history.onChanged(() => void refresh(query))
   }, [query, refresh])
 
-  const remove = useCallback(async (id: string) => {
-    await window.api.history.remove(id)
-    setEntries((prev) => prev.filter((entry) => entry.id !== id))
+  // Main rejects a write that missed disk: logged and shown here (not an unhandled rejection), cleared by a later success or after a few seconds.
+  const [error, setError] = useState<string | null>(null)
+  const errorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  useEffect(
+    () => () => {
+      if (errorTimerRef.current) clearTimeout(errorTimerRef.current)
+    },
+    []
+  )
+  const clearError = useCallback(() => {
+    if (errorTimerRef.current) clearTimeout(errorTimerRef.current)
+    errorTimerRef.current = null
+    setError(null)
   }, [])
+  const showError = useCallback(
+    (action: string, err: unknown) => {
+      const reason = errorMessage(err)
+      window.api.log.rendererError(`could not ${action} a history entry: ${reason}`)
+      clearError()
+      setError(`Could not ${action}: ${reason}`)
+      errorTimerRef.current = setTimeout(clearError, ERROR_MS)
+    },
+    [clearError]
+  )
+
+  const remove = useCallback(
+    async (id: string) => {
+      try {
+        await window.api.history.remove(id)
+      } catch (err) {
+        showError('delete', err)
+        return
+      }
+      clearError()
+      setEntries((prev) => prev.filter((entry) => entry.id !== id))
+    },
+    [clearError, showError]
+  )
 
   const [copiedId, setCopiedId] = useState<string | null>(null)
 
@@ -46,28 +82,34 @@ export function HistoryScreen({ onOpenEntry }: HistoryScreenProps): React.JSX.El
     const ok = await copyToClipboard(bestText(entry))
     if (!ok) return
     setCopiedId(entry.id)
-    // A different row's copy button can be clicked before this timer fires -
-    // only clear the flash if this row is still the one showing it.
+    // Another row's copy may land before this fires: only clear the flash if this row still shows it.
     setTimeout(() => setCopiedId((current) => (current === entry.id ? null : current)), 1500)
   }, [])
 
-  // Restores the cleaned original - no model call, just writing back text
-  // that is already stored. save() resolves with the updated row, which is
-  // patched into local state directly (as `remove` above does) rather than
-  // re-querying the whole store.
-  const revert = useCallback(async (entry: DictationEntry) => {
-    const updated = await window.api.history.save({
-      id: entry.id,
-      rawTranscript: entry.rawTranscript,
-      cleanedText: entry.cleanedText,
-      displayText: entry.cleanedText,
-      displayMode: 'none',
-      wordCount: entry.wordCount,
-      durationMs: entry.durationMs,
-      wpm: entry.wpm
-    })
-    setEntries((prev) => prev.map((e) => (e.id === updated.id ? updated : e)))
-  }, [])
+  // Restores the cleaned original (no model call). save() resolves with the updated row, patched into local state like `remove` above.
+  const revert = useCallback(
+    async (entry: DictationEntry) => {
+      let updated: DictationEntry
+      try {
+        updated = await window.api.history.save({
+          id: entry.id,
+          rawTranscript: entry.rawTranscript,
+          cleanedText: entry.cleanedText,
+          displayText: entry.cleanedText,
+          displayMode: 'none',
+          wordCount: entry.wordCount,
+          durationMs: entry.durationMs,
+          wpm: entry.wpm
+        })
+      } catch (err) {
+        showError('revert', err)
+        return
+      }
+      clearError()
+      setEntries((prev) => prev.map((e) => (e.id === updated.id ? updated : e)))
+    },
+    [clearError, showError]
+  )
 
   return (
     <section className="history-screen">
@@ -84,6 +126,12 @@ export function HistoryScreen({ onOpenEntry }: HistoryScreenProps): React.JSX.El
         </div>
       </header>
 
+      {error && (
+        <p className="history-screen__error" role="alert">
+          {error}
+        </p>
+      )}
+
       {!loading && entries.length === 0 && (
         <p className="history-screen__empty">
           {query
@@ -95,10 +143,7 @@ export function HistoryScreen({ onOpenEntry }: HistoryScreenProps): React.JSX.El
       <ul className="history-screen__list">
         {entries.map((entry) => (
           <li key={entry.id} className="history-screen__item">
-            {/* Spans, not <p>/<div>: a <button> may only contain phrasing
-                content, so flow elements in here would be invalid markup.
-                Both classes already set their own `display`, so this is
-                purely a correctness change with no visual effect. */}
+            {/* Spans, not <p>/<div>: a <button> may only contain phrasing content. */}
             <button
               type="button"
               className="history-screen__item-main"
@@ -114,14 +159,7 @@ export function HistoryScreen({ onOpenEntry }: HistoryScreenProps): React.JSX.El
                 )}
               </span>
             </button>
-            {/* Siblings of history-screen__item-main, never nested inside it -
-                same reason as above, plus a <button> cannot itself contain
-                another interactive element. Being siblings rather than
-                descendants also means none of these need stopPropagation: a
-                click here never bubbles through item-main's onClick (see the
-                delete button, which lost its own stopPropagation call when
-                the row's click handler moved off the <li> and onto
-                item-main specifically). */}
+            {/* Siblings of item-main, not nested: a <button> can't contain another interactive element, and a click here never bubbles through item-main's onClick, so no stopPropagation. */}
             <div className="history-screen__actions">
               <button
                 type="button"

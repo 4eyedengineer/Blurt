@@ -6,9 +6,7 @@ import App from './App'
 import { SettingsProvider } from './context/SettingsContext'
 import { OverlayApp } from './overlay/OverlayApp'
 
-// The push-to-talk overlay window (src/main/overlay.ts) loads this exact
-// same renderer bundle with a `#overlay` hash so it doesn't need a second
-// entry point/build target - route on that instead.
+// The overlay window (src/main/overlay.ts) loads this same bundle with a `#overlay` hash, avoiding a second entry point.
 const isOverlay = window.location.hash === '#overlay'
 if (isOverlay) {
   document.documentElement.classList.add('overlay-shell')

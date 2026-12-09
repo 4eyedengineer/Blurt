@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { initialOverlayState, overlayReducer, type OverlayState } from './overlayState'
+import { initialOverlayState, overlayReducer, pasteBadge, type OverlayState } from './overlayState'
 
 describe('overlayReducer', () => {
   it('starts idle', () => {
@@ -15,6 +15,8 @@ describe('overlayReducer', () => {
       copied: true,
       pasted: true,
       pasteMessage: 'stale message',
+      cleanupFailed: true,
+      incomplete: true,
       errorMessage: null
     }
     const next = overlayReducer(dirty, { type: 'start' })
@@ -171,5 +173,244 @@ describe('overlayReducer - a hold that captured no speech', () => {
     // The provisional guess the final pass overruled must not survive.
     expect(next.liveText).toBe('')
     expect(next.finalText).toBe('')
+  })
+})
+
+/**
+ * A paste outcome belongs to a result, and a result can arrive after the next
+ * hold has started (see OverlayController.handleResult). The pill is showing
+ * that newer hold by then, so the outcome must not land on it.
+ */
+describe('overlayReducer - paste-status during a newer hold', () => {
+  const status = {
+    type: 'paste-status',
+    copied: true,
+    pasted: true,
+    message: 'Copied and pasted.'
+  } as const
+
+  it('is ignored while recording', () => {
+    const recording = overlayReducer(initialOverlayState, { type: 'start' })
+    expect(overlayReducer(recording, status)).toBe(recording)
+  })
+
+  it('is ignored while cleaning', () => {
+    let state = overlayReducer(initialOverlayState, { type: 'start' })
+    state = overlayReducer(state, { type: 'stop' })
+    expect(overlayReducer(state, status)).toBe(state)
+  })
+
+  it('is ignored on an error pill', () => {
+    let state = overlayReducer(initialOverlayState, { type: 'start' })
+    state = overlayReducer(state, { type: 'failed', message: 'boom' })
+    expect(overlayReducer(state, status)).toBe(state)
+  })
+})
+
+/**
+ * Cleanup failed after transcription succeeded: the raw words are pasted, and
+ * the pill must say so rather than present them as a cleaned result.
+ */
+describe('overlayReducer - cleanup failed', () => {
+  it('goes straight from cleaning to done showing the raw transcript', () => {
+    let state = overlayReducer(initialOverlayState, { type: 'start' })
+    state = overlayReducer(state, { type: 'stop' })
+    state = overlayReducer(state, { type: 'cleanup-failed', raw: 'um hello world' })
+    expect(state.phase).toBe('done')
+    expect(state.finalText).toBe('um hello world')
+    expect(state.cleanupFailed).toBe(true)
+    expect(state.diffTokens).toEqual([])
+  })
+
+  it('still takes the paste outcome once done', () => {
+    let state = overlayReducer(initialOverlayState, { type: 'start' })
+    state = overlayReducer(state, { type: 'stop' })
+    state = overlayReducer(state, { type: 'cleanup-failed', raw: 'hello' })
+    state = overlayReducer(state, {
+      type: 'paste-status',
+      copied: true,
+      pasted: true,
+      message: 'Copied and pasted.'
+    })
+    expect(pasteBadge(state)).toEqual({ text: 'Pasted without cleanup', isError: false })
+  })
+
+  it('is ignored outside the cleaning phase', () => {
+    const recording = overlayReducer(initialOverlayState, { type: 'start' })
+    expect(overlayReducer(recording, { type: 'cleanup-failed', raw: 'x' })).toBe(recording)
+    expect(overlayReducer(initialOverlayState, { type: 'cleanup-failed', raw: 'x' })).toBe(
+      initialOverlayState
+    )
+  })
+
+  it('a new hold starts without it', () => {
+    let state = overlayReducer(initialOverlayState, { type: 'start' })
+    state = overlayReducer(state, { type: 'stop' })
+    state = overlayReducer(state, { type: 'cleanup-failed', raw: 'x' })
+    expect(overlayReducer(state, { type: 'start' }).cleanupFailed).toBe(false)
+  })
+})
+
+describe('pasteBadge', () => {
+  const base = {
+    copied: false,
+    pasted: false,
+    pasteMessage: null,
+    cleanupFailed: false,
+    incomplete: false
+  }
+
+  it('says Pasted when pasted', () => {
+    expect(pasteBadge({ ...base, copied: true, pasted: true })).toEqual({
+      text: 'Pasted ✓',
+      isError: false
+    })
+  })
+
+  it('shows the copy-only message when auto-paste is off', () => {
+    expect(pasteBadge({ ...base, copied: true, pasteMessage: 'Copied to clipboard.' })).toEqual({
+      text: 'Copied to clipboard.',
+      isError: false
+    })
+  })
+
+  it('falls back to Copied when there is no message', () => {
+    expect(pasteBadge({ ...base, copied: true })).toEqual({ text: 'Copied ✓', isError: false })
+  })
+
+  it('is blank until a paste outcome arrives', () => {
+    expect(pasteBadge(base)).toEqual({ text: '', isError: false })
+  })
+
+  it('flags a failed paste as an error, with or without a skipped cleanup', () => {
+    const failed = { ...base, copied: true, pasteMessage: 'Paste failed: no focus' }
+    expect(pasteBadge(failed)).toEqual({ text: 'Paste failed: no focus', isError: true })
+    expect(pasteBadge({ ...failed, cleanupFailed: true })).toEqual({
+      text: 'Paste failed: no focus',
+      isError: true
+    })
+  })
+
+  it('names the skipped cleanup instead of claiming a cleaned paste or copy', () => {
+    expect(pasteBadge({ ...base, copied: true, pasted: true, cleanupFailed: true }).text).toBe(
+      'Pasted without cleanup'
+    )
+    expect(
+      pasteBadge({ ...base, copied: true, pasteMessage: 'Copied.', cleanupFailed: true }).text
+    ).toBe('Copied without cleanup')
+  })
+})
+
+/**
+ * The final pass failed and the words that are pasted are what it, or the live
+ * ticks, had got through - see LitertBackend.endSession. The pill must not say
+ * "Pasted ✓" over part of what was said.
+ */
+describe('overlayReducer - incomplete result', () => {
+  function toCleaning(): OverlayState {
+    return overlayReducer(overlayReducer(initialOverlayState, { type: 'start' }), {
+      type: 'stop'
+    })
+  }
+
+  it('is carried by a cleaned result', () => {
+    const state = overlayReducer(toCleaning(), {
+      type: 'cleaned',
+      raw: 'um hello',
+      text: 'Hello.',
+      incomplete: true
+    })
+    expect(state.incomplete).toBe(true)
+    expect(state.cleanupFailed).toBe(false)
+  })
+
+  it('is carried by a result whose cleanup failed too', () => {
+    const state = overlayReducer(toCleaning(), {
+      type: 'cleanup-failed',
+      raw: 'hello',
+      incomplete: true
+    })
+    expect(state.incomplete).toBe(true)
+    expect(state.cleanupFailed).toBe(true)
+  })
+
+  it('is false unless the result says so', () => {
+    expect(
+      overlayReducer(toCleaning(), { type: 'cleaned', raw: 'hello', text: 'Hello.' }).incomplete
+    ).toBe(false)
+    expect(overlayReducer(toCleaning(), { type: 'cleanup-failed', raw: 'hello' }).incomplete).toBe(
+      false
+    )
+  })
+
+  it('does not survive into the next hold', () => {
+    let state = overlayReducer(toCleaning(), {
+      type: 'cleaned',
+      raw: 'hello',
+      text: 'Hello.',
+      incomplete: true
+    })
+    state = overlayReducer(state, { type: 'settle' })
+    expect(overlayReducer(state, { type: 'start' }).incomplete).toBe(false)
+  })
+
+  it('shows on the badge once the paste outcome arrives', () => {
+    let state = overlayReducer(toCleaning(), {
+      type: 'cleaned',
+      raw: 'hello',
+      text: 'Hello.',
+      incomplete: true
+    })
+    state = overlayReducer(state, {
+      type: 'paste-status',
+      copied: true,
+      pasted: true,
+      message: 'Copied and pasted.'
+    })
+    expect(pasteBadge(state)).toEqual({ text: 'Pasted (incomplete)', isError: false })
+  })
+})
+
+describe('pasteBadge - incomplete', () => {
+  const base = {
+    copied: false,
+    pasted: false,
+    pasteMessage: null,
+    cleanupFailed: false,
+    incomplete: true
+  }
+
+  it('says Pasted (incomplete), without the tick', () => {
+    expect(pasteBadge({ ...base, copied: true, pasted: true })).toEqual({
+      text: 'Pasted (incomplete)',
+      isError: false
+    })
+  })
+
+  it('says so beside a skipped cleanup too', () => {
+    expect(pasteBadge({ ...base, copied: true, pasted: true, cleanupFailed: true }).text).toBe(
+      'Pasted without cleanup (incomplete)'
+    )
+    expect(pasteBadge({ ...base, copied: true, cleanupFailed: true }).text).toBe(
+      'Copied without cleanup (incomplete)'
+    )
+  })
+
+  it('says so on a copy, with or without the platform message', () => {
+    expect(pasteBadge({ ...base, copied: true }).text).toBe('Copied (incomplete)')
+    expect(
+      pasteBadge({ ...base, copied: true, pasteMessage: 'Copied. Press Ctrl+V to paste.' }).text
+    ).toBe('Copied. Press Ctrl+V to paste. (incomplete)')
+  })
+
+  it('keeps a failed paste an error, and still says so', () => {
+    expect(pasteBadge({ ...base, copied: true, pasteMessage: 'Paste failed: no focus' })).toEqual({
+      text: 'Paste failed: no focus (incomplete)',
+      isError: true
+    })
+  })
+
+  it('stays blank until there is an outcome to qualify', () => {
+    expect(pasteBadge(base)).toEqual({ text: '', isError: false })
   })
 })

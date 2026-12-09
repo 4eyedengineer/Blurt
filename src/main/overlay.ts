@@ -1,21 +1,16 @@
 import { BrowserWindow, screen } from 'electron'
 import { join } from 'path'
 import { is } from '@electron-toolkit/utils'
+import { lockWebContents } from './windowGuards'
 
 const OVERLAY_WIDTH = 600
-// Tall enough for the 3-line teleprompter transcript area (see
-// .overlay-app__transcript in OverlayApp.css) plus its sibling row (the mic
-// level bar while recording, or the paste-status badge once done) and the
-// pill's own vertical padding, with a little slack - see OverlayApp.tsx.
+// Fits the 3-line transcript area plus the level-bar/status row and padding (see OverlayApp.css).
 const OVERLAY_HEIGHT = 136
 const BOTTOM_MARGIN = 48
 
 /**
- * Creates the always-on-top push-to-talk pill. Kept deliberately
- * unfocusable (`focusable: false`) and only ever shown via `showInactive()`
- * (see showOverlayWindow) - the whole point is that the app the user is
- * dictating into never loses OS focus, which is what makes the later
- * simulated-Ctrl+V land in the right place (see paste.ts).
+ * Creates the always-on-top push-to-talk pill. It must stay unfocusable and be
+ * shown via `showInactive()` so the target app keeps focus for the later paste.
  */
 export function createOverlayWindow(): BrowserWindow {
   const window = new BrowserWindow({
@@ -35,14 +30,14 @@ export function createOverlayWindow(): BrowserWindow {
     focusable: false,
     alwaysOnTop: true,
     webPreferences: {
+      // The preload requires nothing but 'electron', so it runs sandboxed.
       preload: join(__dirname, '../preload/index.js'),
-      sandbox: false
+      sandbox: true
     }
   })
+  lockWebContents(window.webContents, 'overlay', false)
 
-  // 'screen-saver' is the highest standard alwaysOnTop level Electron
-  // exposes - keeps the pill above other always-on-top windows (e.g. video
-  // call overlays) as reliably as this platform allows.
+  // 'screen-saver' is the highest level, keeping the pill above other always-on-top windows.
   window.setAlwaysOnTop(true, 'screen-saver')
   window.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
   positionOverlayWindow(window)

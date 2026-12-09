@@ -4,7 +4,6 @@ import type {
   AudioChunkPayload,
   BackendErrorSource,
   InferenceBackend,
-  StartSessionOptions,
   TransformMode
 } from '../../shared/backend'
 import type { BackendController } from '../backend/backendController'
@@ -15,20 +14,7 @@ function hasErrorSource(
   return typeof (backend as Partial<BackendErrorSource>).onError === 'function'
 }
 
-/**
- * Wires the currently-active InferenceBackend up to IPC. Every handler
- * resolves `controller.getBackend()` at call time (not once, up front) so a
- * hot-swap (mock <-> LiteRT-LM, or a sidecar restart producing a new
- * backend instance) is picked up transparently - see
- * src/main/backend/backendController.ts.
- */
-/**
- * Broadcasts a main -> renderer event to every currently-live window that
- * wants it (the main window, and - for dictation session events - the
- * push-to-talk overlay window too, since it drives its own dictation
- * session over the exact same IPC surface - see
- * src/renderer/src/overlay/useOverlayPushToTalk.ts).
- */
+/** Sends a main -> renderer event to every live window (the overlay drives its own dictation sessions too). */
 function broadcast(
   getWindows: () => Array<BrowserWindow | null>,
   channel: string,
@@ -39,13 +25,12 @@ function broadcast(
   }
 }
 
+// Handlers call `controller.getBackend()` at call time so a rebuilt backend is picked up.
 export function registerBackendIpc(
   controller: BackendController,
   getWindows: () => Array<BrowserWindow | null>
 ): void {
-  ipcMain.handle(IPC.backend.startSession, (_event, opts?: StartSessionOptions) =>
-    controller.getBackend().startSession(opts)
-  )
+  ipcMain.handle(IPC.backend.startSession, () => controller.getBackend().startSession())
 
   ipcMain.on(IPC.backend.pushAudio, (_event, sessionId: string, payload: AudioChunkPayload) => {
     controller.getBackend().pushAudio(sessionId, new Int16Array(payload.buffer))
@@ -73,10 +58,7 @@ export function registerBackendIpc(
 
   ipcMain.handle(IPC.backend.getStatus, () => controller.getStatus())
 
-  // Partial-transcript / session-error subscriptions are per backend-instance
-  // EventEmitters, so they need to be re-attached every time the backend
-  // itself is swapped out (not just when settings change - a rebuild can
-  // fail and fall back to a different concrete instance).
+  // Subscriptions are per backend instance, so re-attach whenever the backend is swapped.
   let unsubscribePartial: () => void = () => {}
   let unsubscribeError: () => void = () => {}
   let unsubscribeTextStream: () => void = () => {}

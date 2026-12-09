@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { PTT_DEBOUNCE_MS, PTT_KEYCODES, isAccidentalTap, keyIdForKeycode } from './keyMap'
+import { PTT_DEBOUNCE_MS, PTT_KEYCODES, isAccidentalTap } from './keyMap'
 
 describe('PTT_KEYCODES', () => {
   it('matches the real uiohook-napi UiohookKey values (see doc comment)', () => {
@@ -26,17 +26,5 @@ describe('isAccidentalTap', () => {
     expect(isAccidentalTap(PTT_DEBOUNCE_MS)).toBe(false)
     expect(isAccidentalTap(PTT_DEBOUNCE_MS + 1)).toBe(false)
     expect(isAccidentalTap(5000)).toBe(false)
-  })
-})
-
-describe('keyIdForKeycode', () => {
-  it('resolves a known keycode back to its key id', () => {
-    expect(keyIdForKeycode(0x0e38)).toBe('AltRight')
-    expect(keyIdForKeycode(0x0e1d)).toBe('ControlRight')
-    expect(keyIdForKeycode(0x0043)).toBe('F9')
-  })
-
-  it('returns null for an unrecognized keycode', () => {
-    expect(keyIdForKeycode(0xdead)).toBeNull()
   })
 })

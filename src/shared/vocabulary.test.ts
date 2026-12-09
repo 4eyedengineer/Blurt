@@ -1,11 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import {
+  addVocabularyEntry,
   applyVocabularyCorrections,
   formatCorrection,
   historyWordSuggestions,
   editDistance,
   findMisrecognitions,
   parseVocabulary,
+  removeVocabularyEntry,
   soundex
 } from './vocabulary'
 
@@ -251,5 +253,31 @@ describe('historyWordSuggestions', () => {
     const filler = Array.from({ length: 1500 }, (_, i) => `alpha${i} beta${i} gamma${i}`)
     const suggestions = historyWordSuggestions([...filler, 'the quinn model'])
     expect(suggestions).toContain('quinn')
+  })
+})
+
+describe('addVocabularyEntry', () => {
+  it('appends the trimmed entry', () => {
+    expect(addVocabularyEntry(['Kubernetes'], '  LiteRT ')).toEqual(['Kubernetes', 'LiteRT'])
+  })
+
+  it('returns the same list for a blank entry', () => {
+    const entries = ['Kubernetes']
+    expect(addVocabularyEntry(entries, '   ')).toBe(entries)
+  })
+
+  it('returns the same list for a duplicate in any casing', () => {
+    const entries = ['Kubernetes']
+    expect(addVocabularyEntry(entries, ' kubernetes ')).toBe(entries)
+  })
+})
+
+describe('removeVocabularyEntry', () => {
+  it('removes the entry in any casing', () => {
+    expect(removeVocabularyEntry(['Kubernetes', 'LiteRT'], 'kubernetes')).toEqual(['LiteRT'])
+  })
+
+  it('leaves the others alone when it is not there', () => {
+    expect(removeVocabularyEntry(['Kubernetes'], 'LiteRT')).toEqual(['Kubernetes'])
   })
 })

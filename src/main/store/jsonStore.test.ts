@@ -1,8 +1,27 @@
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { JsonStore } from './jsonStore'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+// Lets a test make the rename step fail the way Windows does; everything else is real.
+const renameFault = vi.hoisted(() => ({
+  fail: null as null | (() => NodeJS.ErrnoException | null)
+}))
+vi.mock('fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('fs')>()
+  return {
+    ...actual,
+    renameSync: (from: string, to: string) => {
+      const err = renameFault.fail?.()
+      if (err) throw err
+      return actual.renameSync(from, to)
+    }
+  }
+})
+vi.mock('../log', () => ({ log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() } }))
+
+import { describeWriteFailure, JsonStore } from './jsonStore'
+import { log } from '../log'
 
 interface Demo {
   name: string
@@ -10,6 +29,31 @@ interface Demo {
 }
 
 const DEFAULT: Demo = { name: 'default', count: 0 }
+
+describe('describeWriteFailure', () => {
+  const errno = (code: string): NodeJS.ErrnoException =>
+    Object.assign(new Error(`${code}: whatever Node says`), { code })
+
+  it.each(['EPERM', 'EACCES', 'EBUSY'])('calls %s a locked or read-only file', (code) => {
+    expect(describeWriteFailure(errno(code))).toBe('the file is locked or read-only.')
+  })
+
+  it('calls ENOSPC a full disk', () => {
+    expect(describeWriteFailure(errno('ENOSPC'))).toBe('the disk is full.')
+  })
+
+  it('names any other error by its code', () => {
+    expect(describeWriteFailure(errno('EIO'))).toBe('EIO.')
+  })
+
+  it('has a generic phrase for an error with no code', () => {
+    expect(describeWriteFailure(new TypeError('Converting circular structure to JSON'))).toBe(
+      'an unexpected error.'
+    )
+    expect(describeWriteFailure('not even an Error')).toBe('an unexpected error.')
+    expect(describeWriteFailure(null)).toBe('an unexpected error.')
+  })
+})
 
 describe('JsonStore', () => {
   let dir: string
@@ -22,6 +66,8 @@ describe('JsonStore', () => {
 
   afterEach(() => {
     rmSync(dir, { recursive: true, force: true })
+    renameFault.fail = null
+    vi.restoreAllMocks()
   })
 
   it('returns the default value when the file does not exist', () => {
@@ -55,13 +101,45 @@ describe('JsonStore', () => {
     // A circular value makes JSON.stringify throw inside write(), standing in
     // for any mid-write failure. What matters is that the file already on
     // disk is still the last thing that wrote successfully rather than an
-    // empty or half-written one.
+    // empty or half-written one - and that the caller is told.
     const circular = { name: 'bad', count: 0 } as Demo & { self?: unknown }
     circular.self = circular
-    expect(() => store.write(circular)).not.toThrow()
+    expect(() => store.write(circular)).toThrow()
 
     expect(JSON.parse(readFileSync(filePath, 'utf-8'))).toEqual({ name: 'survivor', count: 7 })
     expect(readdirSync(dir)).toEqual(['settings.json'])
+  })
+
+  it('does not adopt a value in memory that failed to reach disk', () => {
+    const store = new JsonStore<Demo>(filePath, DEFAULT)
+    store.write({ name: 'survivor', count: 7 })
+
+    const circular = { name: 'bad', count: 0 } as Demo & { self?: unknown }
+    circular.self = circular
+    expect(() => store.write(circular)).toThrow()
+
+    // read() must keep showing what is really persisted, not the failed write.
+    expect(store.read()).toEqual({ name: 'survivor', count: 7 })
+  })
+
+  it('throws, and keeps returning the default, when the file cannot be created at all', () => {
+    // A regular file where the parent directory should be: mkdir fails, as a
+    // rename failing with EPERM would on Windows.
+    writeFileSync(join(dir, 'blocked'), 'not a directory', 'utf-8')
+    const store = new JsonStore<Demo>(join(dir, 'blocked', 'settings.json'), DEFAULT)
+
+    expect(() => store.write({ name: 'lost', count: 1 })).toThrow()
+    expect(store.read()).toEqual(DEFAULT)
+  })
+
+  it('writes compact JSON by default and indented JSON when asked', () => {
+    const compact = join(dir, 'compact.json')
+    new JsonStore<Demo>(compact, DEFAULT).write({ name: 'a', count: 1 })
+    expect(readFileSync(compact, 'utf-8')).toBe('{"name":"a","count":1}')
+
+    const pretty = join(dir, 'pretty.json')
+    new JsonStore<Demo>(pretty, DEFAULT, { pretty: true }).write({ name: 'a', count: 1 })
+    expect(readFileSync(pretty, 'utf-8')).toBe('{\n  "name": "a",\n  "count": 1\n}')
   })
 
   it('reads and merges plain UTF-8 JSON with no BOM', () => {
@@ -118,5 +196,85 @@ describe('JsonStore', () => {
 
     const reread = new JsonStore<Demo>(filePath, DEFAULT)
     expect(reread.read()).toEqual({ name: 'saved', count: 5 })
+  })
+
+  describe('when the rename is refused', () => {
+    const errno = (code: string): NodeJS.ErrnoException =>
+      Object.assign(new Error(`${code}: operation not permitted, rename`), { code })
+
+    beforeEach(() => {
+      vi.mocked(log.warn).mockClear()
+      vi.mocked(log.error).mockClear()
+      // The pauses between attempts are real waits; none are needed to see them requested.
+      vi.spyOn(Atomics, 'wait').mockReturnValue('timed-out')
+    })
+
+    it('retries a transient EPERM and lands the write, logging each retry at warn', () => {
+      const store = new JsonStore<Demo>(filePath, DEFAULT)
+      let failures = 2
+      renameFault.fail = () => (failures-- > 0 ? errno('EPERM') : null)
+
+      store.write({ name: 'kept', count: 3 })
+
+      expect(JSON.parse(readFileSync(filePath, 'utf-8'))).toEqual({ name: 'kept', count: 3 })
+      expect(store.read()).toEqual({ name: 'kept', count: 3 })
+      expect(readdirSync(dir)).toEqual(['settings.json'])
+      expect(log.warn).toHaveBeenCalledTimes(2)
+      expect(log.warn).toHaveBeenCalledWith(expect.stringContaining('EPERM'))
+      expect(Atomics.wait).toHaveBeenCalledTimes(2)
+      expect(log.error).not.toHaveBeenCalled()
+    })
+
+    it('gives up after a few attempts, throws, logs the failure at error and leaves no temp file', () => {
+      const store = new JsonStore<Demo>(filePath, DEFAULT)
+      store.write({ name: 'survivor', count: 7 })
+      vi.mocked(log.warn).mockClear()
+      renameFault.fail = () => errno('EBUSY')
+
+      expect(() => store.write({ name: 'lost', count: 1 })).toThrow(
+        'the file is locked or read-only.'
+      )
+
+      expect(log.warn).toHaveBeenCalledTimes(3)
+      expect(log.error).toHaveBeenCalledTimes(1)
+      expect(log.error).toHaveBeenCalledWith(expect.stringContaining('EBUSY'))
+      expect(JSON.parse(readFileSync(filePath, 'utf-8'))).toEqual({ name: 'survivor', count: 7 })
+      expect(readdirSync(dir)).toEqual(['settings.json'])
+      expect(store.read()).toEqual({ name: 'survivor', count: 7 })
+    })
+
+    it('does not retry a failure that waiting cannot fix', () => {
+      const store = new JsonStore<Demo>(filePath, DEFAULT)
+      renameFault.fail = () => errno('ENOSPC')
+
+      expect(() => store.write({ name: 'lost', count: 1 })).toThrow('the disk is full.')
+
+      expect(Atomics.wait).not.toHaveBeenCalled()
+      expect(log.warn).not.toHaveBeenCalled()
+      expect(log.error).toHaveBeenCalledTimes(1)
+      expect(log.error).toHaveBeenCalledWith(expect.stringContaining('ENOSPC'))
+    })
+
+    it('throws a short sentence, not the raw filesystem error, and logs the raw one in full', () => {
+      const store = new JsonStore<Demo>(filePath, DEFAULT)
+      const raw = Object.assign(
+        new Error(`EPERM: operation not permitted, rename '${filePath}.tmp' -> '${filePath}'`),
+        { code: 'EPERM' }
+      )
+      renameFault.fail = () => raw
+
+      let thrown: Error | undefined
+      try {
+        store.write({ name: 'lost', count: 1 })
+      } catch (err) {
+        thrown = err as Error
+      }
+
+      // This is what the renderer shows after "Could not save: ": one line, no path.
+      expect(thrown?.message).toBe('the file is locked or read-only.')
+      expect(thrown?.message).not.toContain(dir)
+      expect(thrown?.cause).toBe(raw)
+      expect(log.error).toHaveBeenCalledWith(expect.stringContaining(raw.message))
+    })
   })
 })

@@ -9,19 +9,8 @@ import {
 } from './venvResolver'
 import { log } from '../log'
 
-/**
- * Orchestrates the packaged app's first-run bootstrap when no healthy venv
- * is found under the runtime base dir (`%LOCALAPPDATA%\Blurt` on Windows,
- * `$HOME/Library/Application Support/Blurt` on macOS - see
- * `venvResolver.ts`'s `getRuntimeBaseDir`/`isRuntimeManagedPlatform`): find a
- * Python 3.10+ interpreter, create the venv, pip install the pinned
- * `litert-lm` version into it. Deliberately does NOT auto-install Python via
- * winget, Homebrew, or anything else - the packaged app is meant to be a
- * normal, unsurprising native app on each platform; silently shelling out to
- * a package manager on first launch is not that. If no interpreter is
- * found, this throws `NoPythonFoundError` and the caller shows a hard error
- * screen instead.
- */
+// First-run bootstrap: find Python 3.11+, create the venv, pip install the pinned specs.
+// It never auto-installs Python; without one it throws `NoPythonFoundError` for the error screen.
 
 export interface PythonCandidate {
   cmd: string
@@ -29,47 +18,11 @@ export interface PythonCandidate {
 }
 
 /**
- * Deterministic probe order - first hit wins, no "pick the newest" scoring.
- *
- * Windows: the `py` launcher (ships with every python.org installer) is
- * tried before bare `python` specifically because a bare `python` on
- * Windows PATH is the least reliable of the three (can be the Microsoft
- * Store app-execution-alias stub, or absent entirely, even when `py` isn't).
- *
- * macOS: absolute paths to real interpreters are probed before any bare
- * name - the opposite emphasis from Windows, and deliberate. A bare
- * `python3`/`python` is still resolved via a PATH lookup (`spawnSync` with
- * no shell still does an `execvp`-style PATH search for a command with no
- * `/` in it), and on a Mac with no Homebrew or python.org Python installed,
- * PATH very often still resolves `python3` to `/usr/bin/python3` - the
- * Xcode Command Line Tools' stub binary, not a real interpreter. Invoking
- * that stub when CLT isn't installed does not fail cleanly the way a
- * missing binary normally would: it pops a blocking system dialog ("The
- * "python3" command requires the command line developer tools...") and
- * only then returns non-zero, which would surface as a confusing GUI
- * interruption in the middle of what's supposed to be a quiet background
- * probe loop. Checking well-known absolute install locations first means
- * the common case (Homebrew or python.org actually installed) never
- * reaches that bare-name fallback at all, and so never risks the dialog.
- *
- * Order within the absolute-path candidates: Homebrew
- * (`/opt/homebrew/bin/...` - the Apple Silicon prefix; we ship arm64-only,
- * so Intel Homebrew's `/usr/local` is irrelevant here) before the
- * python.org Framework install path, and within each, the newest
- * known-good pinned minor version (3.12) before the previous one (3.11)
- * before that location's unversioned `python3` symlink - mirroring
- * Windows's "prefer the newest known-good, fall back gracefully" shape. The
- * trailing bare `python3`/`python` stays as a genuine last resort (not
- * removed entirely) for interpreters this has no well-known absolute path
- * for - pyenv shims, conda envs, etc. - accepting the CLT-stub hazard only
- * once every specific known location has already come up empty.
- *
- * `/usr/bin/python3` itself is deliberately never listed as a candidate:
- * unlike the paths above, it is exactly the ambiguous path that can be
- * either the CLT stub or (if CLT is installed) a real but too-old
- * interpreter - Apple's CLT-bundled Python has never shipped 3.10+ - so
- * listing it explicitly would buy nothing over the existing bare-name
- * fallback while suggesting it's a location worth trusting.
+ * Deterministic probe order, first hit wins. Windows tries the `py` launcher
+ * before bare `python` (which may be the Store alias stub). macOS probes absolute
+ * Homebrew/python.org paths before bare names, because a bare `python3` can resolve
+ * to the Xcode CLT stub, which pops a blocking install dialog (and never ships 3.11+).
+ * `/usr/bin/python3` is therefore deliberately never listed; bare names stay a last resort.
  */
 export function pythonCandidatesFor(platform: NodeJS.Platform): PythonCandidate[] {
   if (platform === 'win32') {
@@ -90,12 +43,7 @@ export function pythonCandidatesFor(platform: NodeJS.Platform): PythonCandidate[
       { cmd: 'python', args: [] }
     ]
   }
-  // Generic posix fallback. Real dev use on Linux/WSL never reaches this via
-  // the packaged app - `isRuntimeManagedPlatform` in venvResolver.ts (win32
-  // and darwin only) excludes it from the managed-venv flow entirely, in
-  // favor of a hand-configured sidecar command (see `DEFAULT_MANAGED_COMMAND`
-  // in shared/types.ts). Kept so this pure logic stays unit-testable on a
-  // plain Linux host/CI.
+  // Generic posix fallback, kept so this logic stays unit-testable on Linux (never used there in the app).
   return [
     { cmd: 'python3', args: [] },
     { cmd: 'python', args: [] }
@@ -109,45 +57,25 @@ export interface FoundPython {
   version: string
 }
 
-/** True for "3.10", "3.11", "3.12", ... - false for anything older or a malformed version string. */
+/** Oldest Python 3 minor the runtime can use: set by the ONNX Runtime pin's `Requires-Python`, so a 3.10 is rejected before pip fails. */
+const MIN_PYTHON_MINOR = 11
+
+/** True for "3.11", "3.12", ... - false for anything older or a malformed version string. */
 export function isPythonVersionOk(version: string): boolean {
   const match = version.match(/^(\d+)\.(\d+)$/)
   if (!match) return false
   const major = Number(match[1])
   const minor = Number(match[2])
-  return major === 3 && minor >= 10
+  return major === 3 && minor >= MIN_PYTHON_MINOR
 }
 
 /**
- * How long a single interpreter probe may take before it is killed and
- * treated as "not a usable Python".
- *
- * This is a real hazard, not a theoretical one, and it is why the timeout
- * exists at all: `spawnSync` blocks the Electron main process outright, and
- * this runs during startup, before any window exists. macOS's
- * `/usr/bin/python3` is an Xcode Command Line Tools stub - invoking it
- * without the tools installed does not fail cleanly, it asks the OS to put
- * up a "install the command line developer tools?" dialog. A bare `python3`
- * is the last-resort darwin candidate (see `pythonCandidatesFor`) and PATH
- * can absolutely resolve it to that stub, so without a bound here a machine
- * in that state could hang Blurt's startup on a modal dialog it never
- * opened, with nothing on screen and nothing in main.log to explain it.
- *
- * Same reasoning - and the same resolution - as `GPU_PROBE_TIMEOUT_MS` in
- * hardware/hardwareProbe.ts: this code runs on OS configurations nobody
- * here has seen, so it must never be able to hang app startup. 5s is far
- * more than a real interpreter needs to print two lines and exit.
+ * Probe timeout. `spawnSync` blocks the main process during startup, and the macOS
+ * CLT stub can sit on a modal dialog forever, so a probe must be bounded.
  */
 const PYTHON_PROBE_TIMEOUT_MS = 5000
 
-/**
- * Probes one candidate by actually invoking it - the only reliable way to
- * learn both its resolved absolute path (`sys.executable`, not just
- * whatever name/launcher was tried) and its version in one shot. Returns
- * null on any failure (not found, wrong version, non-zero exit, malformed
- * output, or `PYTHON_PROBE_TIMEOUT_MS` elapsing) - the caller just moves on
- * to the next candidate.
- */
+/** Runs a candidate to learn its real `sys.executable` and version; null on any failure, including timeout. */
 export function probePython(candidate: PythonCandidate): FoundPython | null {
   try {
     const result = spawnSync(candidate.cmd, [...candidate.args, '-c', PROBE_SCRIPT], {
@@ -155,11 +83,7 @@ export function probePython(candidate: PythonCandidate): FoundPython | null {
       windowsHide: true,
       timeout: PYTHON_PROBE_TIMEOUT_MS
     })
-    // A killed-on-timeout probe is reported via `error.code === 'ETIMEDOUT'`.
-    // It is logged rather than folded into the generic `return null` below,
-    // because "this interpreter hung" and "this interpreter isn't installed"
-    // are very different problems for whoever reads main.log after a user
-    // reports a slow or stuck first launch.
+    // Logged separately: "hung" and "not installed" are different problems for whoever reads main.log.
     if ((result.error as NodeJS.ErrnoException | undefined)?.code === 'ETIMEDOUT') {
       log.warn(
         `runtime: python probe "${candidate.cmd}" timed out after ${PYTHON_PROBE_TIMEOUT_MS}ms and was killed - treating as unusable`
@@ -177,7 +101,7 @@ export function probePython(candidate: PythonCandidate): FoundPython | null {
   }
 }
 
-/** Tries each candidate in order (see `pythonCandidatesFor`); returns the first Python 3.10+ found, or null if none qualify. */
+/** First candidate (in `pythonCandidatesFor` order) that is Python 3.11+, or null. */
 function findPython(platform: NodeJS.Platform = process.platform): FoundPython | null {
   for (const candidate of pythonCandidatesFor(platform)) {
     const found = probePython(candidate)
@@ -187,44 +111,23 @@ function findPython(platform: NodeJS.Platform = process.platform): FoundPython |
 }
 
 /**
- * User-facing copy for `NoPythonFoundError`, shown verbatim on the setup
- * screen's hard-error state (see `runtime/setupWindow.ts`'s
- * `showFatalError`) - kept short, concrete, and actionable, since it's the
- * only thing a stuck user sees.
- *
- * win32's string is byte-identical to the message this codebase used before
- * this function existed - it's only been extracted out of the error class
- * so it's independently testable and so a second platform can get its own
- * copy instead of one Windows-flavored string for everyone.
- *
- * darwin's string steers towards Homebrew/python.org rather than a generic
- * "go install Python", and calls out the Command Line Tools stub by name
- * (see `pythonCandidatesFor`'s doc comment for the mechanics): a user who
- * reacts to this message by running `python3 --version` in Terminal to
- * "check" gets the CLT-install dialog instead of a version string, and
- * installing CLT from that dialog would still leave them stuck (its bundled
- * Python, where present, is well below 3.10) without this saying so
- * explicitly.
- *
- * Every platform other than darwin gets the win32 copy. Not because it's
- * accurate there - "python.exe" plainly isn't - but because
- * `isRuntimeManagedPlatform` (venvResolver.ts) means the packaged app only
- * ever calls this with win32 or darwin in practice; a third bucket of copy
- * to maintain for a platform this feature doesn't run on isn't worth it.
+ * User-facing copy for `NoPythonFoundError`, shown on the setup error screen. The darwin text
+ * names the Xcode CLT stub because running `python3` in Terminal triggers its install dialog.
+ * Non-darwin platforms get the Windows copy (only win32 and darwin reach this in practice).
  */
 export function noPythonFoundMessage(platform: NodeJS.Platform): string {
   if (platform === 'darwin') {
     return (
-      'No Python 3.10+ installation was found. Install it with Homebrew ' +
+      'No Python 3.11+ installation was found. Install it with Homebrew ' +
       '("brew install python@3.12") or a python.org installer for macOS, then ' +
       "relaunch Blurt. (macOS's built-in /usr/bin/python3 is just an Xcode " +
       'Command Line Tools stub, not a full interpreter, so it does not count.)'
     )
   }
-  return 'No Python 3.10+ installation was found. Install Python 3.10+ from python.org (check "Add python.exe to PATH"), then relaunch Blurt.'
+  return 'No Python 3.11+ installation was found. Install Python 3.11+ from python.org (check "Add python.exe to PATH"), then relaunch Blurt.'
 }
 
-/** Thrown by `runFirstRunSetup` when no Python 3.10+ interpreter can be found - its `.message` is the exact user-facing copy shown on the setup screen's hard-error state (see `noPythonFoundMessage`). */
+/** Thrown by `runFirstRunSetup` when no Python 3.11+ is found; its message is shown verbatim (see `noPythonFoundMessage`). */
 export class NoPythonFoundError extends Error {
   constructor(platform: NodeJS.Platform = process.platform) {
     super(noPythonFoundMessage(platform))
@@ -234,7 +137,7 @@ export class NoPythonFoundError extends Error {
 
 export type SetupLogFn = (line: string) => void
 
-/** Spawns `cmd args`, streaming complete stdout/stderr lines to `onLine` as they arrive (buffered across chunk boundaries, same approach as `sidecar.ts`'s `handleStdout`), resolving on a zero exit code and rejecting otherwise. */
+/** Spawns `cmd args`, streaming whole stdout/stderr lines (buffered across chunks) to `onLine`; rejects on a non-zero exit. */
 function streamSpawn(cmd: string, args: string[], onLine: SetupLogFn): Promise<void> {
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, { windowsHide: true })
@@ -264,9 +167,9 @@ export interface SetupStepDef {
   label: string
 }
 
-/** Ordered step list surfaced on the setup screen - see main/index.ts's wiring and the setup window's step-list UI. */
+/** Ordered steps shown on the setup screen. */
 export const SETUP_STEPS: SetupStepDef[] = [
-  { id: 'python', label: 'Finding Python 3.10+' },
+  { id: 'python', label: 'Finding Python 3.11+' },
   { id: 'venv', label: 'Creating virtual environment' },
   { id: 'litert-lm', label: 'Installing speech engine' }
 ]
@@ -277,13 +180,7 @@ export interface FirstRunSetupCallbacks {
   onLine: SetupLogFn
 }
 
-/**
- * Runs the full first-run bootstrap in order: find Python, create the venv,
- * pip-install the pinned litert-lm. Only called when `isVenvHealthy(venv)`
- * is already false (see main/index.ts) - always runs every step, no
- * per-step "already done" skip logic, since a partially-set-up venv on a
- * fresh packaged install would be unusual enough to just start clean.
- */
+/** Runs every step in order, with no per-step skip logic. Only called when `isVenvHealthy` is false. */
 export async function runFirstRunSetup(
   venv: VenvPaths,
   callbacks: FirstRunSetupCallbacks
@@ -306,15 +203,11 @@ export async function runFirstRunSetup(
     ['-m', 'pip', 'install', '--quiet', '--upgrade', 'pip'],
     callbacks.onLine
   )
-  // One pip invocation for all of them, so the resolver sees the whole set
-  // at once and the marker below can only ever be written for a venv where
-  // every package installed together.
+  // One pip call so the resolver sees the whole set and the marker implies they installed together.
   const specs = runtimePipSpecs()
   callbacks.onLine(`Installing ${specs.join(', ')}...`)
   await streamSpawn(venv.pythonExe, ['-m', 'pip', 'install', '--quiet', ...specs], callbacks.onLine)
-  // Last, and only on success: this file is what tells the next launch it
-  // does not need to do any of the above again, so writing it earlier would
-  // let a half-installed venv claim to be complete.
+  // Written last, only on success: writing it earlier would let a half-installed venv look complete.
   writeFileSync(join(venv.venvDir, RUNTIME_MARKER_FILENAME), runtimeMarkerContents(), 'utf-8')
   callbacks.onStepDone('litert-lm')
 

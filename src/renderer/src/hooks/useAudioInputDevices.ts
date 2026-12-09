@@ -5,11 +5,7 @@ export interface AudioInputDevice {
   label: string
 }
 
-/**
- * Chromium's synthetic "track the system default" entries. Blurt already
- * models that itself with an empty `inputDeviceId`, so listing them too
- * would just be the same choice twice under a worse name.
- */
+/** Chromium's synthetic "track the system default" entries; Blurt models that with an empty `inputDeviceId`, so listing them duplicates it. */
 const PSEUDO_DEVICE_IDS = new Set(['default', 'communications'])
 
 /** The audio inputs worth offering, from a raw `enumerateDevices()` list. */
@@ -19,21 +15,14 @@ export function toSelectableInputs(devices: MediaDeviceInfo[]): AudioInputDevice
     .map((d) => ({ deviceId: d.deviceId, label: d.label || 'Unnamed input' }))
 }
 
-/**
- * The microphones the user can actually pick from, kept current as devices
- * come and go (a headset connecting, a USB mic unplugged) via the
- * `devicechange` event.
- */
+/** The microphones the user can pick from, kept current via `devicechange`. */
 export function useAudioInputDevices(): AudioInputDevice[] {
   const [devices, setDevices] = useState<AudioInputDevice[]>([])
 
   const refresh = useCallback(async () => {
     try {
       let all = await navigator.mediaDevices.enumerateDevices()
-      // Device labels are withheld until the page has been granted
-      // microphone access at least once, and an unlabelled list of opaque
-      // device ids is not a picker anyone can use. Opening a stream and
-      // immediately closing it is the only way to unlock the names.
+      // Labels are withheld until mic access has been granted once; opening and closing a stream is the only way to unlock them.
       if (all.some((d) => d.kind === 'audioinput' && !d.label)) {
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
         stream.getTracks().forEach((track) => track.stop())

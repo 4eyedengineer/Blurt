@@ -1,9 +1,4 @@
-/**
- * Dictation stats, shared so the main process (the push-to-talk overlay's
- * history write - see main/overlayController.ts) and the renderer (the
- * Dictate screen's live stats bar) compute them the same way. Pure, no
- * Electron/DOM dependencies.
- */
+/** Dictation stats, shared so main (history write) and the renderer compute them identically. Pure. */
 
 export function countWords(text: string): number {
   const trimmed = text.trim()

@@ -7,17 +7,9 @@ import eslintPluginReactRefresh from 'eslint-plugin-react-refresh'
 
 export default defineConfig(
   {
-    // 'scripts/**': plain, untyped Node utility scripts (e.g. integration-live.mjs) run directly
-    // with `node`, not part of the app's TS build - same rationale as excluding
-    // src/renderer/public/** (plain JS that runs outside the normal bundling/type-checking path).
-    ignores: [
-      '**/node_modules',
-      '**/dist',
-      '**/out',
-      'src/renderer/public/**',
-      'scripts/**',
-      '.runtime/**'
-    ]
+    // src/renderer/public/** is plain JS that runs outside the normal
+    // bundling/type-checking path.
+    ignores: ['**/node_modules', '**/dist', '**/out', 'src/renderer/public/**', '.runtime/**']
   },
   tseslint.configs.recommended,
   eslintPluginReact.configs.flat.recommended,
