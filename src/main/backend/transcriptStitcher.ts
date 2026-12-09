@@ -1,23 +1,9 @@
 /**
- * Pure text-stitching helper for `LitertBackend`'s rolling-window partial
- * ticks (see litertBackend.ts's window/commit logic in `runPartialTranscription`).
- *
- * Each partial tick only re-transcribes a bounded trailing slice of audio
- * (not the whole session, see `DEFAULT_PARTIAL_WINDOW_MS`), and that slice
- * deliberately starts a little *before* the point where already-committed
- * text ends (`DEFAULT_PARTIAL_WINDOW_OVERLAP_MS` of overlap) so a word
- * cut off at the committed boundary gets a full second chance to be heard
- * whole. That means the window's own transcript typically starts by
- * re-saying the tail end of `committedText` - `stitchTranscript` finds that
- * repeated tail (word-boundary matching, not raw substring matching, since
- * the two transcriptions are independent model calls and won't necessarily
- * agree on punctuation/case at the seam) and drops it so the displayed text
- * doesn't visibly duplicate words.
- *
- * This is inherently a live-display approximation - unlike `endSession`'s
- * single full-buffer final pass (see litertBackend.ts), there is no
- * guarantee the seam is clean. Seam flicker/artifacts are an accepted
- * tradeoff for keeping partial-tick cost flat regardless of session length.
+ * Joins `LitertBackend`'s rolling-window partial ticks. Each window starts
+ * `DEFAULT_PARTIAL_WINDOW_OVERLAP_MS` before the committed text ends, so its transcript usually
+ * re-says the committed tail; `stitchTranscript` finds that repeat (by word, since the two decodes
+ * may disagree on punctuation and case at the seam) and drops it. A live-display approximation:
+ * the seam is not guaranteed clean.
  */
 
 /** Strips leading/trailing non-alphanumeric characters and lowercases, for tolerant word-boundary comparison. */
@@ -31,20 +17,11 @@ function splitWords(text: string): string[] {
 }
 
 /**
- * Merges `committedText` (already-finalized text from earlier windows) with
- * `windowText` (the raw, possibly-still-streaming transcript of the current
- * rolling window, which was asked to re-cover a little already-committed
- * audio for overlap). Returns the full display text - callers show the
- * return value directly, they never need to append it to anything else.
- *
- * Algorithm: find the longest run of words at the end of `committedText`
- * that also appears at the start of `windowText` (case-insensitive,
- * punctuation-insensitive) and drop that duplicated run from the window's
- * side before appending. Falls back to a plain concatenation when no
- * word-level overlap is found, and additionally handles the case where the
- * committed text's last word is itself a truncated *prefix* of the window's
- * first word (e.g. the committed window ended mid-word) by preferring the
- * window's presumably-complete version of that word.
+ * Merges `committedText` with `windowText` (the current window's transcript, which re-covers a
+ * little committed audio) into the full display text, not something to append. Drops the longest run
+ * of words at the end of `committedText` that also starts `windowText` (ignoring case and
+ * punctuation), else concatenates. If committed's last word is a truncated prefix of the window's
+ * first (cut mid-word), the window's version wins.
  */
 export function stitchTranscript(committedText: string, windowText: string): string {
   const committed = committedText.trim()
@@ -74,17 +51,12 @@ export function stitchTranscript(committedText: string, windowText: string): str
   }
 
   if (overlap === 0) {
-    // No whole-word overlap - check for the "cut mid-word at the seam"
-    // case: committed's last word may be a truncated prefix of window's
-    // first (now complete) word. If so, prefer the window's version of
-    // that one word rather than showing both the truncated and complete
-    // forms back to back.
+    // No whole-word overlap: committed's last word may be a mid-word cut that is a prefix of the
+    // window's first, now complete, word; prefer the window's version rather than show both.
     const lastCommitted = normalizeWord(committedWords[committedWords.length - 1] ?? '')
     const firstWindow = normalizeWord(windowWords[0] ?? '')
     if (
-      // Require at least 2 characters so real (short) words like "a"/"I"/
-      // "to" - which are legitimately prefixes of many other words - don't
-      // get misidentified as truncated mid-word cuts.
+      // Require 2+ characters so short real words ("a", "I", "to") are not mistaken for truncated cuts.
       lastCommitted.length > 1 &&
       firstWindow.length > lastCommitted.length &&
       firstWindow.startsWith(lastCommitted)

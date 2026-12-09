@@ -1,41 +1,10 @@
 /**
- * Custom vocabulary, which is two features wearing one settings field.
- *
- * A plain entry ("Kubernetes") is a spelling the cleanup model is told to
- * respect. An entry written `heard -> wanted` ("Quin -> Qwen") is a literal
- * correction applied to the recogniser's output before anything else sees it.
- *
- * The split exists because the two cases fail differently, measured against
- * the real Gemma 4 E2B sidecar on one dictation containing both "Quin" and
- * "Quinn":
- *
- *   hint given to the cleanup model                        result
- *   ----------------------------------------------------  ---------------
- *   (none)                                                 Quin / Quinn
- *   "Spell these terms this way ...: Qwen"                 Quin / Quinn
- *   "... replace any word that looks like a misrecognition" Quin / Quinn
- *   "The recognizer writes Qwen as Quin or Quinn"          Quin / Qwen
- *   "Replace \"Quin\" and \"Quinn\" with \"Qwen\""           Qwen / Qwen
- *
- * Two things follow. A list of *correct* spellings cannot fix a
- * mistranscription at all - "Qwen" never appears in the text, so there is
- * nothing for the model to spell correctly, and the first three rows are all
- * no-ops. And even handed the wrong spelling explicitly, the model corrected
- * one occurrence and missed the other (row four). So corrections are done
- * here, in code, where they cannot be half-applied, and only genuine
- * spelling guidance is spent on prompt budget.
- *
- * Corrections deliberately run against the recogniser's output rather than
- * the cleaned text, so the live transcript shows them too - the term is
- * wrong on screen the whole time you are speaking otherwise.
- *
- * Nobody types the left-hand side. Asking a user which misspellings to
- * enumerate is asking them to predict a speech recogniser, and it fails the
- * first time out: an entry of `Quin -> Qwen` did nothing for a dictation that
- * came back "quinn", because word-bounded matching (correctly) will not fire
- * inside a longer word. `findMisrecognitions` is the answer - the app already
- * has every raw transcript it has ever produced, so it can look up what it
- * actually wrote instead of asking.
+ * Custom vocabulary: two features in one settings field. A plain entry ("Kubernetes") is a
+ * spelling hint for the cleanup model. A `heard -> wanted` entry is a literal correction applied
+ * to the recogniser's output, in code, because the model half-applies corrections and a list of
+ * correct spellings can't fix a word that never appears. Corrections run on raw output so the
+ * live transcript shows them too. `findMisrecognitions` proposes the left-hand side from past
+ * transcripts, since users can't predict recogniser errors.
  */
 
 export interface VocabularyCorrection {
@@ -55,12 +24,8 @@ export interface ParsedVocabulary {
 const CORRECTION_SEPARATOR = '->'
 
 /**
- * Splits the flat `customVocabulary` string list into its two kinds.
- *
- * Parsing at read time rather than changing the stored shape keeps the
- * setting a `string[]`, so existing entries keep working untouched and there
- * is nothing to migrate. An entry with a separator but a blank side
- * ("-> Qwen", "Quin ->") is dropped rather than guessed at.
+ * Splits the flat `customVocabulary` list into its two kinds. Parsing at read time keeps the
+ * stored shape a `string[]` (no migration). Entries with a blank side are dropped.
  */
 export function parseVocabulary(entries: string[] | undefined): ParsedVocabulary {
   const spellings: string[] = []
@@ -89,17 +54,10 @@ function escapeRegExp(text: string): string {
 }
 
 /**
- * Applies every correction to `text` in a single pass.
- *
- * One pass, not one per correction, so a correction can never rewrite what an
- * earlier one just produced - `a -> b` and `b -> c` together must not turn an
- * "a" into a "c". Longest `from` first, so a more specific term wins over one
- * that is a prefix of it.
- *
- * Matching is case-insensitive and word-bounded, and the replacement is used
- * exactly as written: the point of the feature is that the user has decided
- * on the spelling. The boundaries are only applied on a side that actually
- * ends in a word character, so a term like "C++" still matches.
+ * Applies every correction in a single pass, so `a -> b` and `b -> c` can't turn "a" into "c".
+ * Longest `from` first so a specific term beats a prefix of it. Matching is case-insensitive and
+ * word-bounded only on a side that ends in a word character (so "C++" still matches); the
+ * replacement is used exactly as written.
  */
 export function applyVocabularyCorrections(
   text: string,
@@ -111,8 +69,7 @@ export function applyVocabularyCorrections(
   const lookup = new Map<string, string>()
   for (const { from, to } of ordered) {
     const key = from.toLowerCase()
-    // First one wins, so a duplicated `from` behaves predictably rather than
-    // depending on which happens to be sorted last.
+    // First wins, so a duplicated `from` is predictable.
     if (!lookup.has(key)) lookup.set(key, to)
   }
 
@@ -140,20 +97,10 @@ const MIN_CANDIDATE_LENGTH = 3
 const MAX_CANDIDATES = 6
 
 /**
- * Soundex, the 1918 census algorithm: a letter plus three digits, equal for
- * words that sound alike.
- *
- * This is the load-bearing matcher, and edit distance cannot replace it.
- * "Qwen" to "quinn" is three edits on a four-letter word - further apart than
- * any threshold could safely allow - because the recogniser's mistakes are
- * phonetic rather than orthographic. It heard a sound and chose a plausible
- * spelling. Soundex puts both at Q500 and finds it immediately.
- *
- * Deliberately the coarse version rather than something like Metaphone, which
- * is more precise and gets this exact case wrong: Metaphone folds the "qu" in
- * "quin" to a K and separates it from "Qwen". Coarseness is affordable here
- * because candidates can only ever be words the user has really dictated, and
- * every match it proposes is visible and removable afterwards.
+ * Soundex: a letter plus three digits, equal for words that sound alike. Edit distance can't
+ * replace it (recogniser mistakes are phonetic: "Qwen" vs "quinn" is three edits but both are
+ * Q500), and Metaphone is more precise but separates this exact case. Coarseness is fine since
+ * candidates come only from words the user said and are removable.
  */
 export function soundex(word: string): string {
   const letters = word.toUpperCase().replace(/[^A-Z]/g, '')
@@ -173,8 +120,7 @@ export function soundex(word: string): string {
   let previous = code(letters[0])
   for (const letter of letters.slice(1)) {
     const digit = code(letter)
-    // Same-coded letters in a row collapse to one, and H/W do not break that
-    // run, while a vowel does - so "quinn" is Q5, not Q55.
+    // Same-coded letters collapse and H/W don't break the run, but a vowel does: "quinn" is Q5.
     if (digit && digit !== previous) out += digit
     if (!'HW'.includes(letter)) previous = digit
     if (out.length === 4) break
@@ -182,7 +128,7 @@ export function soundex(word: string): string {
   return out.padEnd(4, '0')
 }
 
-/** Levenshtein distance, iterative single-row. Complements soundex for ordinary letter-level slips. */
+/** Levenshtein distance (single-row); complements soundex for letter-level slips. */
 export function editDistance(a: string, b: string): number {
   const s = a.toLowerCase()
   const t = b.toLowerCase()
@@ -206,25 +152,16 @@ function tokenize(text: string): string[] {
 }
 
 /**
- * Every distinct word in `transcripts` that looks like the recogniser's
- * attempt at `target`, most frequent first.
- *
- * `transcripts` must be RAW transcripts, not cleaned text: cleanup capitalizes
- * and reflows, and what matters here is exactly what the recogniser emitted.
- *
- * The matcher is deliberately generous - either a soundex hit or a small
- * edit distance qualifies - because it is proposing from a closed set of
- * words the user has genuinely said, not deciding anything at transcription
- * time. A coincidence costs one click to remove; a miss costs the whole
- * feature, which is the failure this replaces.
+ * Distinct words in `transcripts` that look like the recogniser's attempt at `target`, most
+ * frequent first. Must be RAW transcripts (cleanup reflows them). Deliberately generous (soundex
+ * hit or small edit distance): a false match costs one click, a miss costs the feature.
  */
 export function findMisrecognitions(target: string, transcripts: string[]): string[] {
   const wanted = target.trim().toLowerCase()
   if (wanted.length < MIN_CANDIDATE_LENGTH) return []
 
   const wantedSoundex = soundex(wanted)
-  // Scaled to the word, so a long term tolerates more slippage than a short
-  // one where two edits could reach an unrelated word entirely.
+  // Scaled to the word: two edits on a short word could reach an unrelated one.
   const maxEdits = Math.max(1, Math.floor(wanted.length / 4))
 
   const counts = new Map<string, number>()
@@ -245,13 +182,8 @@ export function findMisrecognitions(target: string, transcripts: string[]): stri
 }
 
 /**
- * One correction, in the stored `string[]` form.
- *
- * Formatting rather than storing a richer type keeps what the user sees in
- * Settings identical to what is written to disk: an entry that misfires can be
- * deleted like any other, and no UI has to know whether it was typed or
- * suggested. Returns '' when either side is missing, so a half-filled form is
- * a no-op rather than a broken entry.
+ * One correction in the stored `string[]` form, so Settings shows exactly what is on disk and
+ * suggested entries are deletable like typed ones. '' if either side is missing.
  */
 export function formatCorrection(from: string, to: string): string {
   const heard = from.trim()
@@ -260,29 +192,30 @@ export function formatCorrection(from: string, to: string): string {
   return `${heard} ${CORRECTION_SEPARATOR} ${wanted}`
 }
 
+/** `entries` plus `entry` trimmed, or `entries` itself when `entry` is blank or already there in any casing. */
+export function addVocabularyEntry(entries: string[], entry: string): string[] {
+  const trimmed = entry.trim()
+  const key = trimmed.toLowerCase()
+  if (!trimmed || entries.some((e) => e.toLowerCase() === key)) return entries
+  return [...entries, trimmed]
+}
+
+/** `entries` without `entry`, matched in any casing. */
+export function removeVocabularyEntry(entries: string[], entry: string): string[] {
+  const key = entry.toLowerCase()
+  return entries.filter((e) => e.toLowerCase() !== key)
+}
+
 /**
- * Ceiling on the suggestion list, to bound the DOM for a very long history.
- *
- * Deliberately far above a realistic vocabulary: 199 real dictations produced
- * 1186 distinct words. An earlier 300 was chosen as "a list rather than a
- * dump" and was simply wrong, because it silently decided WHICH words could
- * be suggested. Most words in a history appear once, so the alphabetical
- * tiebreak below ran out somewhere in the a's, and "quinn" - the word this
- * whole feature exists to fix - was not in the list at all.
+ * Ceiling on the suggestion list, bounding the DOM. Keep it far above a realistic vocabulary:
+ * it decides inclusion, and a low cap once dropped the very word the feature exists to fix.
  */
 const MAX_SUGGESTIONS = 5000
 
 /**
- * Distinct words from past transcripts, rarest first, to autocomplete the
- * "Blurt writes" field.
- *
- * The order is presentation, not filtering: a datalist narrows to what the
- * user has typed, so a word only has to be present to be findable. Rarest
- * first still earns its place - a word the recogniser mangles is one it does
- * not know, so jargon and product names sort above "the" and "model" for
- * anyone browsing the list rather than typing into it - but the cap above is
- * what decides inclusion, and it must stay high enough never to be the thing
- * that answers "can I fix this word?".
+ * Distinct words from past transcripts, rarest first, to autocomplete the "Blurt writes" field.
+ * Order is presentation only (jargon the recogniser mangles sorts above "the"); the cap decides
+ * inclusion.
  */
 export function historyWordSuggestions(transcripts: string[]): string[] {
   const counts = new Map<string, number>()

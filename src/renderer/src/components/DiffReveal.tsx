@@ -12,17 +12,9 @@ export interface DiffRevealProps {
 const SETTLE_START_DELAY_MS = 60
 
 /**
- * Inline word-diff view shown briefly between "raw transcript" and "cleaned
- * text" once a cleanup (or voice-edit) pass finishes - see
- * useDictationSession/DictateScreen and useOverlayPushToTalk/OverlayApp for
- * how long each keeps this mounted before swapping to the plain settled
- * text. Purely presentational and self-contained: removed words strike
- * through and fade to transparent, inserted/changed words' highlight fades
- * away, and then the gaps the removed words leave behind close up so the
- * text ends the reveal reading exactly like the final cleaned text. All of
- * it is CSS (see DiffReveal.css for the timings), kicked off by the one
- * class toggle below shortly after mount - the parent is responsible for
- * unmounting this once the whole sequence has had time to finish.
+ * Inline word-diff shown briefly after a cleanup or voice-edit: removed words strike through and fade, changed words'
+ * highlight fades, then the gaps close so it ends reading like the final text. All CSS (see DiffReveal.css), started by one
+ * class toggle after mount; the parent must unmount it once the sequence has had time to finish.
  */
 export function DiffReveal({ tokens, compact = false }: DiffRevealProps): React.JSX.Element {
   const [settling, setSettling] = useState(false)
@@ -61,9 +53,7 @@ export function DiffReveal({ tokens, compact = false }: DiffRevealProps): React.
           case 'replace':
             return (
               <span key={index}>
-                {/* The separator lives inside the deleted span, not between
-                    the two, so it collapses along with the word it belongs
-                    to - see DiffReveal.css. */}
+                {/* The separator lives inside the deleted span so it collapses with its word - see DiffReveal.css. */}
                 <span className="diff-reveal__delete">{token.before} </span>
                 <span className="diff-reveal__insert">{token.after}</span>{' '}
               </span>

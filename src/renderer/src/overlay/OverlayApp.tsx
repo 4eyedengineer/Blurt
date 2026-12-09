@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef } from 'react'
 import { useOverlayPushToTalk } from './useOverlayPushToTalk'
+import { pasteBadge } from './overlayState'
 import { DiffReveal } from '../components/DiffReveal'
 import './OverlayApp.css'
 
@@ -15,31 +16,12 @@ interface TeleprompterProps {
 }
 
 /**
- * Fixed-height (3 lines) "teleprompter" viewport: text wraps normally and
- * the text block is bottom-anchored via pure CSS (`flex-direction:
- * column-reverse` in OverlayApp.css - see the comment there), so the newest
- * line is always the last one visible and older lines overflow out through
- * the top edge (softened by the fade mask). That anchoring needs no JS at
- * all and is exact by construction - no risk of ending up a few pixels
- * short of "true bottom", unlike an earlier version of this component that
- * pinned `scrollTop = scrollHeight` on a `scroll-behavior: smooth`
- * container: profiling that against this same component found Chromium's
- * smooth-scroll animation reliably undershooting the target by several
- * pixels (e.g. settling at 35px into a 40px scroll range) and staying stuck
- * there, which would have permanently clipped a sliver of the newest line.
+ * Fixed 3-line "teleprompter" viewport, bottom-anchored in pure CSS (`flex-direction: column-reverse`, see OverlayApp.css) so
+ * the newest line is always visible. Pinning `scrollTop` on a smooth-scroll container undershot by several pixels in Chromium
+ * and clipped the newest line.
  *
- * The only thing left to smooth is the *transition* when new text wraps
- * onto an additional line and everything above shifts up by one
- * line-height - a instant "FLIP": right after the DOM grows, the text
- * block is nudged down by the height delta (with transitions off) so it
- * still *looks* like the old, shorter layout, then on the next animation
- * frame the nudge is released (transition back on) so it eases up to its
- * real (CSS-anchored) resting position over ~120ms. Verified via a
- * standalone harness that this settles well under 150ms and monotonically
- * (no springiness) even under
- * continuous ~100ms streaming updates, and that it only engages when the
- * line count actually grows (harmless/no-op on updates that just add
- * characters to the current bottom line).
+ * Only the line-wrap shift is animated, as a FLIP: when the DOM grows, nudge the block down by the height delta with
+ * transitions off, then release on the next frame so it eases up to its CSS-anchored position.
  */
 function Teleprompter({ updateKey, children }: TeleprompterProps): React.JSX.Element {
   const textRef = useRef<HTMLDivElement>(null)
@@ -72,12 +54,7 @@ function Teleprompter({ updateKey, children }: TeleprompterProps): React.JSX.Ele
   )
 }
 
-/**
- * The push-to-talk pill rendered in the separate always-on-top overlay
- * window (see src/main/overlay.ts) - loaded via the `#overlay` hash route,
- * see src/renderer/src/main.tsx. Entirely driven by useOverlayPushToTalk;
- * this component is just presentation.
- */
+/** The push-to-talk pill in the always-on-top overlay window (see src/main/overlay.ts, `#overlay` route in main.tsx). Presentation only; useOverlayPushToTalk drives it. */
 export function OverlayApp(): React.JSX.Element {
   const {
     phase,
@@ -88,12 +65,16 @@ export function OverlayApp(): React.JSX.Element {
     copied,
     pasted,
     pasteMessage,
+    cleanupFailed,
+    incomplete,
     errorMessage
   } = useOverlayPushToTalk()
 
   if (phase === 'idle') {
     return <div className="overlay-app overlay-app--hidden" />
   }
+
+  const badge = pasteBadge({ copied, pasted, pasteMessage, cleanupFailed, incomplete })
 
   return (
     <div className="overlay-app" role="status">
@@ -131,12 +112,12 @@ export function OverlayApp(): React.JSX.Element {
             <Teleprompter updateKey={finalText}>{finalText || '(empty)'}</Teleprompter>
             <div
               className={
-                !pasted && pasteMessage?.startsWith('Paste failed')
+                badge.isError
                   ? 'overlay-app__badge overlay-app__badge--error'
                   : 'overlay-app__badge'
               }
             >
-              {pasted ? 'Pasted ✓' : (pasteMessage ?? (copied ? 'Copied ✓' : ''))}
+              {badge.text}
             </div>
           </>
         )}

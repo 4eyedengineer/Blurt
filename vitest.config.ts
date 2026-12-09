@@ -1,17 +1,16 @@
-import { resolve } from 'path'
+import { mkdtempSync } from 'fs'
+import { tmpdir } from 'os'
+import { join, resolve } from 'path'
 import { defineConfig } from 'vitest/config'
 
-// Deliberately separate from electron.vite.config.ts - these are plain
-// node-environment unit tests for pure logic modules (litertWire.ts and
-// friends), not part of the electron-vite main/preload/renderer build.
+// Separate from electron.vite.config.ts: plain node-environment unit tests.
+// One temp dir per run, which every test's os.tmpdir() lands in and
+// vitest.teardown.ts removes, so test fixtures don't pile up in /tmp.
+const runTmp = mkdtempSync(join(tmpdir(), 'blurt-test-'))
+process.env.BLURT_TEST_TMP = runTmp
+
 export default defineConfig({
-  // electron.vite.config.ts defines this alias for all three targets, so any
-  // module that imports '@shared/...' at RUNTIME (as opposed to `import
-  // type`, which is erased) could not be pulled into a test at all - the
-  // import simply failed to resolve here. That quietly ruled out testing
-  // every screen and most components, since they reach @shared through
-  // lib/format.ts and friends, and the limitation was invisible: nothing
-  // failed, the tests just could not be written in the first place.
+  // Mirrors electron.vite.config.ts, so runtime '@shared/...' imports resolve in tests.
   resolve: {
     alias: {
       '@shared': resolve('src/shared')
@@ -19,6 +18,8 @@ export default defineConfig({
   },
   test: {
     environment: 'node',
-    include: ['src/**/*.test.ts']
+    include: ['src/**/*.test.ts'],
+    env: { TMPDIR: runTmp, TMP: runTmp, TEMP: runTmp },
+    globalSetup: ['./vitest.teardown.ts']
   }
 })

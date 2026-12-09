@@ -8,6 +8,7 @@ import {
   getRuntimeBaseDir,
   isRuntimeManagedPlatform,
   isVenvHealthy,
+  resolveDevPython,
   runtimeMarkerContents,
   venvPathsFor
 } from './venvResolver'
@@ -50,6 +51,24 @@ describe('isRuntimeManagedPlatform', () => {
     expect(isRuntimeManagedPlatform('linux')).toBe(false)
     expect(isRuntimeManagedPlatform('freebsd')).toBe(false)
     expect(isRuntimeManagedPlatform('aix')).toBe(false)
+  })
+})
+
+describe('resolveDevPython', () => {
+  it("defaults to the repo's own .runtime/venv", () => {
+    expect(resolveDevPython('/home/dev/blurt', {})).toBe('/home/dev/blurt/.runtime/venv/bin/python')
+  })
+
+  it('takes BLURT_PYTHON over the repo venv', () => {
+    expect(resolveDevPython('/home/dev/blurt', { BLURT_PYTHON: '/opt/py/bin/python3.12' })).toBe(
+      '/opt/py/bin/python3.12'
+    )
+  })
+
+  it('ignores an empty BLURT_PYTHON rather than spawning ""', () => {
+    expect(resolveDevPython('/home/dev/blurt', { BLURT_PYTHON: '  ' })).toBe(
+      '/home/dev/blurt/.runtime/venv/bin/python'
+    )
   })
 })
 

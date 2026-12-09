@@ -1,25 +1,9 @@
 /**
- * Pure word-level diff between a "before" and "after" text, used to render
- * the brief inline diff-reveal shown when the cleanup pass (and, more
- * cheaply, voice-edit) replaces text - see DiffReveal.tsx and
- * useDictationSession's/useOverlayPushToTalk's use of it. No DOM/React here
- * so it's trivial to unit test - see wordDiff.test.ts.
+ * Pure word-level diff for the inline diff-reveal (see DiffReveal.tsx); no DOM/React, so unit-testable (wordDiff.test.ts).
  *
- * Algorithm: classic LCS (longest common subsequence) over whitespace-
- * tokenized words, matched case-insensitively and with punctuation stripped
- * (`coreKey`) so a word that only gained/lost punctuation or changed case
- * still aligns to "the same word" instead of showing as a spurious
- * delete+insert pair. Two aligned tokens are then classified:
- *   - 'equal' if they're identical ignoring case (casing-only differences
- *     are not meaningful content changes - the cleanup pass fixing
- *     capitalization shouldn't be flagged as a change)
- *   - 'replace' if they differ only in punctuation (per the task spec:
- *     "treat punctuation-only differences as replacements")
- * Tokens with no counterpart in the other text are 'delete' (before-only)
- * or 'insert' (after-only) - this is what makes an actually-different word
- * (not just re-punctuated) show up as an adjacent delete+insert pair rather
- * than a same-position replace, matching how most word-diff tools render a
- * wholesale word swap.
+ * LCS over whitespace-split words, matched on `coreKey` (case- and punctuation-insensitive) so a re-punctuated or re-cased word
+ * aligns instead of showing as delete+insert. Aligned pairs are 'equal' if identical ignoring case (capitalization fixes aren't
+ * content changes), else 'replace' (punctuation-only). Unaligned tokens are 'delete'/'insert', so a real word swap is an adjacent pair.
  */
 export type DiffOp = 'equal' | 'delete' | 'insert' | 'replace'
 
@@ -41,11 +25,7 @@ function coreKey(word: string): string {
   return word.toLowerCase().replace(/[^\p{L}\p{N}]/gu, '')
 }
 
-/**
- * Word-level diff of `before` -> `after`. Returns a flat sequence of tokens
- * in reading order (interleaving equal/delete/insert/replace) that, read in
- * order, reconstructs both texts.
- */
+/** Word-level diff of `before` -> `after`: tokens in reading order that reconstruct both texts. */
 export function diffWords(before: string, after: string): DiffToken[] {
   const beforeWords = tokenize(before)
   const afterWords = tokenize(after)

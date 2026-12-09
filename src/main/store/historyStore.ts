@@ -14,10 +14,6 @@ export class HistoryStore {
     return [...this.store.read()].sort((a, b) => b.createdAt - a.createdAt)
   }
 
-  get(id: string): DictationEntry | null {
-    return this.store.read().find((e) => e.id === id) ?? null
-  }
-
   search(query: string): DictationEntry[] {
     const q = query.trim().toLowerCase()
     if (!q) return this.list()
@@ -29,7 +25,7 @@ export class HistoryStore {
     )
   }
 
-  /** Creates a new entry, or updates an existing one if `id` is provided. */
+  /** Creates a new entry, or updates an existing one if `id` is provided. Throws if it could not be written to disk. */
   save(entry: NewDictationEntry & { id?: string }): DictationEntry {
     const all = this.store.read()
     if (entry.id) {
@@ -47,6 +43,7 @@ export class HistoryStore {
     return created
   }
 
+  /** Throws if the removal could not be written to disk. */
   remove(id: string): void {
     this.store.write(this.store.read().filter((e) => e.id !== id))
   }

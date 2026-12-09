@@ -2,13 +2,13 @@ import { randomUUID } from 'crypto'
 import { EventEmitter } from 'events'
 import { promises as fsPromises } from 'fs'
 import path from 'path'
-import type {
-  AudioChunk,
-  BackendError,
-  BackendErrorSource,
-  InferenceBackend,
-  StartSessionOptions,
-  TransformMode
+import {
+  PCM_SAMPLE_RATE,
+  type AudioChunk,
+  type BackendError,
+  type BackendErrorSource,
+  type InferenceBackend,
+  type TransformMode
 } from '../../shared/backend'
 import {
   buildCleanupRequest,
@@ -37,178 +37,50 @@ import { collapseRepeatedPhrases } from './repeatedPhrases'
 import { log } from '../log'
 
 /**
- * How often (ms of *new* audio, not wall-clock time) to fire a partial
- * re-transcription tick.
- *
- * This is what sets the live transcript's cadence, and it is a budget
- * rather than a preference: the effective cadence is
- * `max(interval, tickCost + minIdleGap)`, so setting it below what a tick
- * actually costs buys nothing and just leaves ticks queueing.
- *
- * Was 1500ms, chosen when a tick meant a call into the 2.5 GB language
- * model. Transcription now runs on a dedicated recogniser (see
- * resources/asr.py), and a tick got roughly three times cheaper - measured
- * on a real Windows machine, warm, against the window sizes below:
- *
- *     window   1s     2s     3s     4s
- *     cost   335ms  405ms  557ms  731ms
- *
- * Note how little the cost falls with a shorter window: most of a tick is
- * fixed overhead and only the rest scales with how much was actually said.
- * That is why `DEFAULT_PARTIAL_WINDOW_MS` no longer tries to keep the window
- * small, and it changes what this number means. A tick now costs about
- * 440ms early in a dictation and about 1.3s a minute in, so the cadence is
- * interval-bound at first and cost-bound later: the effective rate is
- * `max(interval, tickCost + minIdleGap)` throughout.
- *
- * 700ms is therefore a floor rather than a target. It is left where it is
- * because it is the right rate for the short dictations that make up most
- * of them, and because lowering the ceiling instead - by shrinking the
- * window - is what made the live transcript wrong. `partialInFlight` skips
- * a tick outright if the previous one hasn't finished, so a long dictation,
- * or slow hardware, degrades to its own natural rate instead of queueing.
+ * Ms of *new* audio (not wall-clock) between partial ticks. The effective cadence is
+ * `max(interval, tickCost + minIdleGap)`, so a lower value only queues ticks.
+ * 700 ms: a tick costs ~440 ms early in a dictation (557 ms at a 3 s window, RTX 3060).
  */
 export const DEFAULT_PARTIAL_INTERVAL_MS = 700
 /**
- * Bound on how much trailing audio a *partial* tick re-transcribes (see
- * `runPartialTranscription`'s window/commit logic), instead of the whole
- * session buffer. This is what keeps a tick's cost bounded no matter how
- * long the session has been running.
- *
- * 60s, up from 3s. The small window was the right answer for a transcriber
- * whose cost was dominated by how much audio it was handed, and that has
- * not been true since transcription moved to the recogniser (resources/
- * asr.py). Measured on this machine against the live sidecar, best of three,
- * warm:
- *
- *     audio     1s     5s    10s    20s    30s    60s   120s   160s   170s
- *     cost   438ms  464ms  514ms  686ms  828ms  1283ms 2371ms 3405ms 10799ms
- *
- * ~430ms of every call is fixed and only ~16ms is spent per second of audio,
- * so a 3s window cost 510ms to a whole 60s session's 1283ms. The window was
- * saving about half a second a tick and paying for it with the entire
- * quality of the live transcript, because 3s is far less context than the
- * recogniser is built to use. Replayed against the real captures in
- * `debug/`, a 26.8s dictation came back through 3s windows as "Process.
- * Okay. you can go ahead and stop collecting audio. scripts as I think you
- * have enough..." and, at 60s, exactly as the final pass renders it.
- *
- * So the window is now sized to cover a whole dictation rather than a
- * phrase: 95% of 251 real dictations ran under 60s, and those now decode
- * from the start of the session on every tick, with `committedText` never
- * used and `stitchTranscript` never asked to join anything. What the
- * teleprompter shows is what the final pass will produce.
- *
- * It stays a bound, for two reasons. Past 60s the cost is real (a tick then
- * takes longer than `DEFAULT_PARTIAL_INTERVAL_MS`, so the live transcript
- * updates at roughly its own speed - see that comment). And the recogniser
- * has a cliff at ~165s where cost jumps 3x, which nothing should ever be
- * allowed to walk into on a per-tick path.
- *
- * `endSession`'s final pass still covers the *entire* buffer, for accuracy,
- * in segments of `FINAL_PASS_SEGMENT_MS` (see its doc comment).
+ * Trailing audio a partial tick re-transcribes. 60 s covers 95% of dictations, and small windows
+ * gave visibly worse live text (a call is ~430 ms fixed + ~16 ms per second of audio). Still a
+ * bound: the recogniser's cost jumps ~3x past ~165 s.
  */
 export const DEFAULT_PARTIAL_WINDOW_MS = 60_000
-/**
- * How much already-committed audio a partial tick's window reaches back
- * into, so a word cut off right at the committed boundary gets a full
- * second chance to be heard whole. `stitchTranscript` (transcriptStitcher.ts)
- * then dedupes the resulting repeated words at the seam.
- */
+/** Committed audio a partial window reaches back into, so a word cut at the boundary is heard whole; `stitchTranscript` dedupes the seam. */
 export const DEFAULT_PARTIAL_WINDOW_OVERLAP_MS = 800
 /**
- * Largest slice of audio `endSession`'s final pass will ask the recogniser
- * to decode in one request. Longer buffers are decoded in successive
- * segments of this length and stitched (see `transcribeWholeBuffer`).
- *
- * The final pass used to be one request for the whole session, however long
- * it was, and that is a promise the recogniser cannot keep. Self-attention
- * is quadratic in audio length, and on a real 19m34s dictation it did not
- * degrade, it failed outright:
- *
- *     [serve_gpu] transcription failed: RUNTIME_EXCEPTION : Non-zero status
- *     code returned while running Add node. Name:'/layers.0/self_attn/Add_2'
- *     ... DmlExecutionProvider ... 80070057 The parameter is incorrect.
- *
- * The failure has a run-up rather than an edge. Measured on this machine,
- * cost tracks ~16ms per second of audio up to 160s (3405ms) and then breaks
- * step at 170s (10799ms) - already 3x, well before the size that kills it.
- *
- * The run-up is also cumulative, which is the part worth being careful
- * about. Sending oversized buffers does not just fail one request at a time:
- * repeating it degraded every subsequent decode roughly 4x (a 60s segment
- * going from ~1.4s to ~5.7s) and eventually took the GPU device down
- * altogether, killing the language model along with the recogniser. See
- * `isDeviceLostLine` in sidecar.ts for what happens then.
- *
- * 60s therefore, matching `DEFAULT_PARTIAL_WINDOW_MS`: it costs a measured
- * ~1.4s, it sits far below the first sign of trouble rather than close to
- * it, and it is a size every partial tick of every long dictation already
- * exercises in production. Measured end to end on a 19.6-minute buffer: 20
- * segments, no failures, 28.9s of decoding, mean 1444ms and flat from the
- * first segment to the last.
+ * Longest slice `endSession`'s final pass sends in one request. Attention is quadratic in audio
+ * length: a 19 min buffer failed outright on DirectML, and oversized requests degrade later
+ * decodes and can take the GPU down (see `isDeviceLostLine`). 60 s costs ~1.4 s a segment.
  */
 export const FINAL_PASS_SEGMENT_MS = 60_000
-/**
- * Extra ms of audio kept in `LitertSession.recentChunks` beyond
- * `partialWindowMs + partialWindowOverlapMs`, so normal ms-rounding/jitter
- * never prunes audio a tick's window still needs before the next push.
- */
+/** Extra ms kept in `recentChunks` beyond window + overlap so ms rounding never prunes audio a tick still needs. */
 const RECENT_CHUNKS_PRUNE_SLACK_MS = 500
 /**
- * Minimum real-world ms required between a partial tick completing and the
- * next one launching - the "spiral guard" from the divergent-spiral finding:
- * without this, `msSinceLastPartial` (which keeps accruing new-audio ms
- * while a tick is in flight, by design - see `shouldLaunchPartialTick`'s doc
- * comment) is often already over threshold the instant a slow tick
- * completes, so the next tick used to launch immediately, back-to-back, with
- * no breathing room. Rolling windows (above) already bound each tick's own
- * cost, but this still matters on CPU-only hardware where a tick can take
- * longer than the interval - it makes such hardware degrade to a slower,
- * stable cadence instead of pegging the CPU with zero-gap requests.
- *
- * Halved from 300ms alongside the cadence itself. It is pure overhead added
- * to every tick, and at a 700ms interval a 300ms floor would have been most
- * of the reduction this retune was for. 150ms still leaves real breathing
- * room between requests on hardware slow enough to need it.
+ * Minimum real ms between a tick completing and the next launching. `msSinceLastPartial` keeps
+ * accruing while a tick runs, so without this a slow tick is followed at once by another.
  */
 const DEFAULT_MIN_PARTIAL_IDLE_GAP_MS = 150
 /** How often (ms) streamed partial/cleanup/transform/voiceEdit text is allowed to reach the renderer - see ThrottledTextEmitter. */
 const DEFAULT_STREAM_THROTTLE_MS = 100
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
-const DEFAULT_SAMPLE_RATE = 16000
+/** How much silence `warmup` sends to load the recogniser. The route decodes any length; this is only long enough to run the model end to end. */
+const RECOGNIZER_WARMUP_MS = 500
+/** Least share of the audio a fallback transcript must cover to be returned after a failed final pass; below that it is a fragment (see `endSession`). */
+const MIN_FALLBACK_COVERAGE = 0.5
 /**
- * RMS (raw int16 units, 0..~32767) below which an accumulated audio buffer
- * is treated as empty/silent rather than sent to the model. Deliberately
- * conservative - true digital silence (a dropped/broken capture path) sits
- * at or near 0; even a quiet room with a live mic reads well above this.
+ * RMS (int16 units) below which a buffer counts as silent. Conservative: a broken capture path
+ * reads ~0, and even a quiet room on a live mic reads well above this.
  */
 const SILENCE_RMS_THRESHOLD = 40
-/** Env var gate for LitertBackend.maybeDumpDebugWav - see README/task notes. */
+/** Gates `maybeDumpDebugWav`. */
 const DEBUG_AUDIO_ENV_VAR = 'BLURT_DEBUG_AUDIO'
 
 /**
- * Whether a piece of text is nothing at all, for the purposes of "is there
- * anything here to rewrite".
- *
- * This tiny predicate guards a real, user-visible data-integrity bug. The
- * cleanup/transform/voiceEdit prompts all mean "rewrite the user's text",
- * and a generative model handed an *empty* user message under that
- * instruction does not return an empty string - it writes a plausible
- * example of the thing it was asked to clean up. Observed verbatim in a
- * real user's history.json: two entries with `rawTranscript: ""` (the
- * transcription pass had correctly reported no speech) and
- * `cleanedText: "I want to go to the store."` - a sentence nobody ever
- * said, invented downstream, copied to the clipboard, and filed into
- * history as if it were a dictation.
- *
- * So the empty transcript was never the failure. It was the *correct
- * answer*, destroyed one step later. Nothing about that is fixable by
- * tuning audio thresholds, and no prompt wording reliably fixes it either
- * (the transcription prompt's own "output nothing if silent" instruction
- * worked exactly as intended - it's the cleanup pass that has no way to
- * distinguish "nothing was said" from "clean up this empty text"). The only
- * robust fix is to never make the call.
+ * Whether there is nothing to rewrite. A model handed an empty message under a rewrite prompt
+ * invents plausible text rather than returning '', so callers must never make the call.
  */
 function isBlank(text: string): boolean {
   return text.trim().length === 0
@@ -216,69 +88,42 @@ function isBlank(text: string): boolean {
 
 interface LitertSession {
   id: string
-  sampleRate: number
-  /**
-   * The FULL archive of every chunk pushed this session, in order - never
-   * pruned. Only read from in `endSession`'s longer-session path (one final
-   * full-buffer transcription for accuracy) and the debug-WAV dump; partial
-   * ticks read from `recentChunks` instead so their cost never scales with
-   * how long the session has been running.
-   */
+  /** Full archive of every chunk pushed, never pruned. Read only by the final pass and the debug WAV dump. */
   chunks: Int16Array[]
   /**
-   * Rolling buffer holding only the trailing `partialWindowMs +
-   * partialWindowOverlapMs + slack` ms of audio - kept in sync with
-   * `chunks` (same chunks pushed to both) but pruned from the front on every
-   * push (see `pruneRecentChunks`). Lets a partial tick slice out its bounded
-   * window in time proportional to the window size, not total session
-   * length.
+   * Only the trailing `partialWindowMs + partialWindowOverlapMs + slack` ms, pruned on each push
+   * (`pruneRecentChunks`), so a tick's slicing cost does not grow with session length.
    */
   recentChunks: Int16Array[]
   /** Total ms of audio currently represented by `recentChunks` (sum of its chunks' durations). */
   recentChunksMs: number
-  /** Cumulative ms of ALL audio ever pushed this session - monotonic, never reset; the audio-time position `chunks`/`recentChunks` currently end at. */
+  /** Cumulative ms of all audio pushed (monotonic); the position `chunks`/`recentChunks` end at. */
   totalAudioMs: number
-  /**
-   * Text committed from earlier rolling windows - fixed, never re-decoded
-   * again. Empty until the session's audio first exceeds one window's worth
-   * (`committedAudioMs` stays 0 until then) - see `runPartialTranscription`.
-   */
+  /** Text from earlier rolling windows: fixed, never re-decoded. Empty until audio first exceeds one window. */
   committedText: string
-  /**
-   * Audio-ms boundary up to which `committedText` is considered fixed. 0
-   * means "no commit has ever happened" - i.e. every partial tick so far has
-   * had a window starting at sample 0, so it covered the *whole* buffer, the
-   * same as the pre-rolling-window design (this is what lets `endSession`
-   * reuse an in-flight tick's result for short sessions - see its doc
-   * comment).
-   */
+  /** Audio-ms boundary `committedText` covers. 0 = no commit yet, so every tick has covered the whole buffer. */
   committedAudioMs: number
   /**
-   * The full merged (`committedText` + that tick's stitched window) display
-   * text produced by the most recently *completed* tick - the commit
-   * candidate promoted into `committedText` (with `lastTickAudioMs`
-   * promoted into `committedAudioMs`) the next time a tick's window would
-   * otherwise have to reach further back than `committedAudioMs` covers.
+   * Merged display text of the last completed tick. Promoted into `committedText` (with
+   * `lastTickAudioMs` into `committedAudioMs`) when the next window can no longer reach back to the commit boundary.
    */
   lastTickMergedText: string
   /** `totalAudioMs` as of the most recently completed tick's dispatch - see `lastTickMergedText`. */
   lastTickAudioMs: number
-  /**
-   * Wall-clock time (per the injectable clock) the most recently completed
-   * tick finished, or null if none ever has - spiral-guard idle-gap
-   * enforcement, see `shouldLaunchPartialTick`.
-   */
+  /** Clock time the last tick finished, or null if none has; feeds the idle-gap guard. */
   lastPartialCompletionAtMs: number | null
   msSinceLastPartial: number
   hasAudio: boolean
   partialInFlight: boolean
   lastTranscript: string
   ended: boolean
+  /** Errors already logged this session, by code and message, so a tick every few hundred ms does not repeat them. See `emitError`. */
+  loggedErrors: Set<string>
 }
 
 export interface LitertBackendOptions {
-  /** Resolved lazily on every request so a sidecar restart/port change is picked up transparently. */
-  getBaseUrl: () => string
+  /** Resolved lazily on every request so a sidecar restart (which gets a new port) is picked up transparently. Null while no engine is up to talk to. */
+  getBaseUrl: () => string | null
   /** Sent as the `model` field on every request; the sidecar has one model loaded regardless. */
   modelId: string
   getVocabulary?: () => string[]
@@ -292,13 +137,9 @@ export interface LitertBackendOptions {
   requestTimeoutMs?: number
   /** How often (ms) streamed text is allowed to reach the renderer - see ThrottledTextEmitter. Mainly a test seam. */
   streamThrottleMs?: number
-  /** Injectable wall clock (ms since epoch), for deterministic spiral-guard tests. Defaults to `Date.now`. */
+  /** Injectable wall clock (ms since epoch), for deterministic idle-gap tests. Defaults to `Date.now`. */
   now?: () => number
-  /**
-   * Directory each session's final accumulated WAV is written to, as
-   * `session-<n>.wav`, when the BLURT_DEBUG_AUDIO=1 env var is set.
-   * No-op (and no directory created) if unset or if the env var isn't '1'.
-   */
+  /** Directory for each session's final WAV (`session-<n>.wav`); written only when BLURT_DEBUG_AUDIO=1. */
   debugAudioDir?: string
 }
 
@@ -307,10 +148,8 @@ function sleep(ms: number): Promise<void> {
 }
 
 /**
- * `InferenceBackend` implementation backed by a LiteRT-LM sidecar HTTP
- * server (`litert-lm serve`, OpenAI-compatible). See litertWire.ts for the
- * request/response shapes this assumes - keep those isolated there so
- * they're easy to adjust once verified against a real server.
+ * `InferenceBackend` backed by the sidecar's HTTP server (`litert-lm serve`, OpenAI-compatible,
+ * plus the recogniser route). Request/response shapes live in litertWire.ts.
  */
 export class LitertBackend implements InferenceBackend, BackendErrorSource {
   private sessions = new Map<string, LitertSession>()
@@ -323,14 +162,8 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
   private readonly streamThrottleMs: number
   private readonly now: () => number
   /**
-   * The real `litert-lm serve` is a plain `http.server.HTTPServer` (not
-   * `ThreadingHTTPServer`) - verified empirically that a second concurrent
-   * request just blocks on the TCP accept until the first fully completes.
-   * Every outgoing request
-   * (transcription, cleanup, transform, voice-edit, warmup) is funneled
-   * through this one promise chain so we never have two fetches in flight
-   * at once, each racing its own timeout clock while actually queued
-   * server-side.
+   * The sidecar's server handles one request at a time (a second blocks on accept), so every
+   * request goes through this chain; otherwise queued requests would race their own timeouts.
    */
   private requestQueue: Promise<void> = Promise.resolve()
   /** Incremented per session that gets debug-dumped, to name session-<n>.wav files. Only touched when BLURT_DEBUG_AUDIO=1. */
@@ -357,27 +190,35 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
   }
 
   /**
-   * Best-effort: sends a throwaway minimal request through the same serial
-   * queue as real requests, to force the sidecar's lazy model load (measured
-   * at ~5.6s cold vs ~1.4s warm for E2B on CPU) to happen right after the
-   * sidecar comes up instead of blocking the user's first real utterance.
-   * Failures are swallowed - a
-   * failed warmup just means the first real request pays the cold-start
-   * cost instead of this one.
+   * Best-effort: loads both models through the serial queue so the first dictation does not pay
+   * for it. The recogniser goes first (~5 s on an RTX 3060, and its load would land on the first
+   * utterance), awaited separately so a dictation starting mid-warmup slots in between. Never
+   * fails startup; the recogniser's result is logged because a failure there is a missing live transcript.
    */
   async warmup(): Promise<void> {
+    const startedAt = Date.now()
+    try {
+      const silence = new Int16Array((PCM_SAMPLE_RATE * RECOGNIZER_WARMUP_MS) / 1000)
+      await this.enqueue(() => this.transcribeAudio(pcm16ToWavBase64(silence)))
+      log.info(`litertBackend: recognizer warmup ok in ${Date.now() - startedAt}ms`)
+    } catch (err) {
+      log.warn(
+        `litertBackend: recognizer warmup failed after ${Date.now() - startedAt}ms: ` +
+          `${err instanceof Error ? err.message : String(err)}`
+      )
+    }
     try {
       await this.enqueue(() => this.chatCompletion(buildWarmupRequest(this.options.modelId)))
     } catch {
-      // Best-effort only - see doc comment above.
+      // A failed chat warmup just means the first cleanup pays the cold-start
+      // cost instead of this one.
     }
   }
 
-  async startSession(opts?: StartSessionOptions): Promise<string> {
+  async startSession(): Promise<string> {
     const id = randomUUID()
     this.sessions.set(id, {
       id,
-      sampleRate: opts?.sampleRate ?? DEFAULT_SAMPLE_RATE,
       chunks: [],
       recentChunks: [],
       recentChunksMs: 0,
@@ -391,7 +232,8 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
       hasAudio: false,
       partialInFlight: false,
       lastTranscript: '',
-      ended: false
+      ended: false,
+      loggedErrors: new Set()
     })
     return id
   }
@@ -400,7 +242,7 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
     const session = this.sessions.get(sessionId)
     if (!session || session.ended) return
 
-    const chunkMs = (chunk.length / session.sampleRate) * 1000
+    const chunkMs = (chunk.length / PCM_SAMPLE_RATE) * 1000
     session.chunks.push(chunk)
     session.recentChunks.push(chunk)
     session.recentChunksMs += chunkMs
@@ -428,18 +270,12 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
     }
   }
 
-  /**
-   * Drops chunks off the front of `session.recentChunks` once they've fallen
-   * further back than any partial tick's window could ever need (bounded by
-   * `partialWindowMs + partialWindowOverlapMs`, plus a slack margin for
-   * ms-rounding) - keeps `recentChunks` a small, session-length-independent
-   * rolling buffer. `session.chunks` (the full archive) is untouched.
-   */
+  /** Drops chunks from the front of `recentChunks` once older than any tick window can need. `chunks` is untouched. */
   private pruneRecentChunks(session: LitertSession): void {
     const keepMs = this.partialWindowMs + this.partialWindowOverlapMs + RECENT_CHUNKS_PRUNE_SLACK_MS
     while (session.recentChunks.length > 1) {
       const front = session.recentChunks[0]
-      const frontMs = (front.length / session.sampleRate) * 1000
+      const frontMs = (front.length / PCM_SAMPLE_RATE) * 1000
       if (session.recentChunksMs - frontMs < keepMs) break
       session.recentChunks.shift()
       session.recentChunksMs -= frontMs
@@ -447,105 +283,64 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
   }
 
   /**
-   * Re-transcribes the whole accumulated buffer so far and streams the
-   * result out via `onStreamText` as it arrives (throttled - see
-   * ThrottledTextEmitter) instead of waiting for the full completion. Each
-   * call streams the *entire* current buffer's transcript from scratch, so
-   * every call to `onStreamText` should be treated as replacing whatever was
-   * shown before, not appending to it - that's inherent to re-transcribing
-   * the whole buffer on every tick rather than doing true incremental ASR.
-   * Shared by `runPartialTranscription` (mid-recording ticks) and
-   * `endSession` (the final tick), which differ only in what they do with
-   * each streamed chunk and the final value.
+   * Transcribes `samples` and reports the text via `onStreamText`. Every call replaces what was
+   * shown before rather than appending. Shared by partial ticks and the final pass.
    */
   private async transcribeSamplesStreaming(
-    session: LitertSession,
     samples: Int16Array,
     onStreamText: (text: string) => void
   ): Promise<string> {
-    const wavBase64 = pcm16ToWavBase64(samples, session.sampleRate)
-    // The one place audio becomes text, so routing it here moves every
-    // caller at once: mid-recording partial ticks, the final full-buffer
-    // pass, and the spoken edit command. Cleanup, transforms and voice edit
-    // are untouched and still run on the language model.
-    //
-    // No streaming to reproduce, and so nothing to throttle. The recogniser
-    // returns the window's whole transcript in one response rather than
-    // token by token, and every tick already replaces what was shown rather
-    // than appending to it (see this method's doc comment), so one direct
-    // call is the complete update. This used to route that single call
-    // through a ThrottledTextEmitter constructed and immediately flushed,
-    // which is the same thing with more moving parts.
-    //
-    // `stripModelPreamble` is deliberately not applied. It exists because a
-    // chat model asked to transcribe sometimes answers conversationally
-    // ("Sure, here is the transcription:"); a recogniser emits speech tokens
-    // and nothing else, so running it here could only ever damage a genuine
-    // transcript that happened to begin with a matching phrase.
+    const wavBase64 = pcm16ToWavBase64(samples)
+    // The one place audio becomes text. The recogniser returns a window's whole transcript in
+    // one response, so there is nothing to throttle. `stripModelPreamble` is deliberately not
+    // applied: it exists for chat models answering conversationally, and on a recogniser it could
+    // only damage a transcript that happens to start with a matching phrase.
     const raw = await this.enqueue(() => this.transcribeAudio(wavBase64))
-    // Custom-vocabulary corrections land here rather than in the cleanup
-    // prompt, for two measured reasons (see shared/vocabulary.ts): telling
-    // the model the *correct* spelling fixes nothing, because the correct
-    // spelling is exactly what is absent from the text, and telling it the
-    // wrong one still left one of two occurrences unfixed. Applying them at
-    // the one place audio becomes text also means the live transcript shows
-    // them, instead of the term staying wrong on screen for the whole
-    // utterance and only being fixed in the final paste.
+    // Vocabulary corrections apply here, not in the cleanup prompt (see shared/vocabulary.ts),
+    // so the live transcript shows them too.
     const text = applyVocabularyCorrections(raw, this.vocabulary().corrections)
     onStreamText(text)
     return text
   }
 
   /**
-   * `endSession`'s final pass over the whole session buffer, in segments no
-   * longer than `FINAL_PASS_SEGMENT_MS` (see that constant for the crash
-   * this exists to prevent).
-   *
-   * Segments overlap by `partialWindowOverlapMs` and are joined with the same
-   * `stitchTranscript` the live path uses, so a word falling on a boundary is
-   * heard whole by the next segment and the repeat is deduped rather than
-   * shown twice. Short sessions - almost all of them - take the single-request
-   * path and are byte-for-byte unchanged.
-   *
-   * Text streams out segment by segment, so a long dictation shows its
-   * transcript filling in rather than sitting on a frozen screen for the
-   * half-minute the decode takes.
+   * `endSession`'s final pass over the whole buffer, in segments of at most `FINAL_PASS_SEGMENT_MS`.
+   * Segments overlap by `partialWindowOverlapMs` and are joined with `stitchTranscript`. Streamed
+   * text is cumulative and comes with `coveredMs` (how much of the buffer it accounts for), so a
+   * caller left with a partial result after a later segment fails knows how much it covers.
    */
   private async transcribeWholeBuffer(
-    session: LitertSession,
     samples: Int16Array,
-    onStreamText: (text: string) => void
+    onStreamText: (text: string, coveredMs: number) => void
   ): Promise<string> {
-    const segmentLength = Math.floor((FINAL_PASS_SEGMENT_MS * session.sampleRate) / 1000)
+    const msOf = (sampleCount: number): number => (sampleCount / PCM_SAMPLE_RATE) * 1000
+    const segmentLength = Math.floor((FINAL_PASS_SEGMENT_MS * PCM_SAMPLE_RATE) / 1000)
     if (samples.length <= segmentLength) {
-      return this.transcribeSamplesStreaming(session, samples, onStreamText)
+      return this.transcribeSamplesStreaming(samples, (text) =>
+        onStreamText(text, msOf(samples.length))
+      )
     }
 
-    const overlapLength = Math.floor((this.partialWindowOverlapMs * session.sampleRate) / 1000)
+    const overlapLength = Math.floor((this.partialWindowOverlapMs * PCM_SAMPLE_RATE) / 1000)
     let joined = ''
     let start = 0
     while (start < samples.length) {
       const end = Math.min(samples.length, start + segmentLength)
       const soFar = joined
       const segmentText = await this.transcribeSamplesStreaming(
-        session,
         samples.subarray(start, end),
         (streamed) => {
-          // Same rule as a partial tick: a segment that decoded to nothing is
-          // an absence of an update, and `stitchTranscript(soFar, '')` would
-          // hand back `soFar` as if it were news.
+          // A segment that decoded to nothing is no update; stitching '' would return `soFar` as news.
           if (!streamed) return
-          onStreamText(stitchTranscript(soFar, streamed))
+          onStreamText(stitchTranscript(soFar, streamed), msOf(end))
         }
       )
       if (segmentText) joined = stitchTranscript(soFar, segmentText)
       if (end >= samples.length) break
-      // Step back by the overlap, never past where this segment began, so a
-      // sample rate low enough to make the overlap the whole segment cannot
-      // stall the loop.
+      // Step back by the overlap, never past this segment's start, so the loop cannot stall.
       start = Math.max(start + 1, end - overlapLength)
     }
-    onStreamText(joined)
+    onStreamText(joined, msOf(samples.length))
     return joined
   }
 
@@ -553,19 +348,19 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
     return parseVocabulary(this.options.getVocabulary?.())
   }
 
+  /** Where the engine is right now. Throws when there is none (it is restarting or gone), rather than aim at a port that may no longer be ours. */
+  private currentBaseUrl(): string {
+    const baseUrl = this.options.getBaseUrl()
+    if (baseUrl === null) throw new SidecarUnreachableError('The engine is not running.')
+    return baseUrl
+  }
+
   /**
-   * Posts one audio window to the sidecar's speech-recognition route (see
-   * resources/serve_gpu.py's "Speech recognition" doc comment) and returns
-   * the transcript.
-   *
-   * Failures are mapped onto the same typed errors the chat path uses, so
-   * everything downstream - session error reporting, the status pill, the
-   * retry logic - treats a recogniser problem exactly like an engine
-   * problem. They are the same process, so in practice they usually are the
-   * same problem.
+   * Posts one audio window to the sidecar's recogniser route (resources/serve_gpu.py) and returns
+   * the transcript. Failures map onto the same typed errors as the chat path.
    */
   private async transcribeAudio(wavBase64: string): Promise<string> {
-    const baseUrl = this.options.getBaseUrl()
+    const baseUrl = this.currentBaseUrl()
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs)
     try {
@@ -579,6 +374,13 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
         text?: string
         error?: string
       } | null
+      // `.catch` above also swallows the abort, so a timeout landing mid-body would otherwise
+      // read as a response with no transcript.
+      if (controller.signal.aborted) {
+        throw new TimeoutBackendError(
+          `Speech recognition timed out after ${this.requestTimeoutMs}ms`
+        )
+      }
       if (!res.ok) {
         throw new RequestFailedError(
           payload?.error ?? `Speech recognition failed (HTTP ${res.status})`
@@ -614,36 +416,14 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
   }
 
   /**
-   * Fires one mid-recording re-transcription tick. Only re-transcribes a
-   * bounded trailing *window* of audio (not the whole session, see
-   * `DEFAULT_PARTIAL_WINDOW_MS`) - the direct fix for the "per-tick cost
-   * grows with session length, falls behind the tick interval after ~4s on
-   * CPU" finding.
+   * One mid-recording tick: re-transcribes a bounded trailing window (`DEFAULT_PARTIAL_WINDOW_MS`),
+   * stitches it onto `committedText` and emits the transcript so far over 'partial'. No
+   * `!session.ended` guard on purpose: the stream keeps running after `endSession` so the live
+   * transcript does not freeze when recording stops.
    *
-   * Window/commit bookkeeping: each tick first checks whether a *plain*
-   * trailing window (ending "now", `partialWindowMs` long) would start
-   * further forward than `session.committedAudioMs` - i.e. whether the next
-   * window would no longer reach back far enough to still cover everything
-   * `committedText` represents. If so, the previous tick's merged output
-   * (`lastTickMergedText`/`lastTickAudioMs`) is promoted into
-   * `committedText`/`committedAudioMs` right now, so it's never lost. The
-   * window actually sent to the model then starts `partialWindowOverlapMs`
-   * before that (possibly just-updated) commit boundary - giving a word cut
-   * off right at the boundary a full second chance to be heard whole - but
-   * never further back than the plain trailing window would allow, which is
-   * what keeps every tick's cost bounded regardless of how far behind
-   * committing has fallen (e.g. after a slow/delayed tick).
-   *
-   * Each streamed chunk is `stitchTranscript`'d against `committedText`
-   * (transcriptStitcher.ts) before being shown, so the displayed text is
-   * always the full transcript-so-far, not just the current window's -
-   * exactly like the pre-rolling-window design from the renderer's point of
-   * view. Streams out over the same 'partial' event throughout - including
-   * after `endSession` has already been called for this session (no
-   * `!session.ended` guard here, deliberately: see `endSession`'s doc
-   * comment for why silencing this stream used to create a long visible
-   * "frozen" gap right when recording stops, which is exactly when the user
-   * is watching most closely).
+   * When the next window can no longer reach back to `committedAudioMs`, the previous tick's merged
+   * output is promoted into `committedText`. The window then starts `partialWindowOverlapMs` before
+   * the commit boundary, but never earlier than the plain trailing window, which bounds cost.
    */
   private async runPartialTranscription(session: LitertSession): Promise<void> {
     session.partialInFlight = true
@@ -651,39 +431,12 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
 
     try {
       const plainWindowStartMs = Math.max(0, tickAudioMs - this.partialWindowMs)
-      // Commit as soon as the *overlap-preserving* window would breach
-      // partialWindowMs, not once the plain window has already overrun the
-      // commit boundary. The difference is one tick's worth of audio and it
-      // decides whether `stitchTranscript` has anything to work with.
+      // Commit as soon as the overlap-preserving window would breach partialWindowMs, not once the
+      // plain window has overrun the commit boundary; otherwise the tick just before a commit has
+      // zero overlap and stitchTranscript cannot dedupe the seam.
       //
-      // Under the old condition (`plainWindowStartMs > committedAudioMs`)
-      // the window is anchored to "now" while the overlap is measured back
-      // from `committedAudioMs`, so as audio accrues between commits the
-      // partialWindowMs cap eats the overlap first: the tick immediately
-      // before a commit had a windowStartMs that had crept all the way up to
-      // committedAudioMs itself, i.e. ZERO overlap. With no repeated words at
-      // the seam, stitchTranscript finds no match and falls back to plain
-      // concatenation - which is how a word ends up duplicated or a
-      // half-decoded fragment ends up spliced into the live transcript, once
-      // every commit cycle.
-      //
-      // Committing `partialWindowOverlapMs` of audio earlier keeps
-      // windowStartMs pinned at `committedAudioMs - overlap` instead, so
-      // every tick carries the full overlap it was designed to. The
-      // `Math.max` below is unchanged and still caps the window, so a tick
-      // that ran long is bounded exactly as before.
-      //
-      // Nothing is committed while the window still reaches back to the start
-      // of the session (`plainWindowStartMs === 0`). Committing means "this
-      // text is final, it will never be decoded again", and it is only ever
-      // forced on us by audio scrolling out of the window. With no audio
-      // scrolled out there is nothing to preserve, and freezing anyway
-      // preserves the *worst* reading there will ever be: the first tick of a
-      // session sees a few hundred ms of speech, and whatever it guessed from
-      // that used to be committed immediately and then carried, uncorrectable,
-      // through the entire dictation. Two real captures replayed through the
-      // old rule opened with a "Process." and a "Yeah." that were never said,
-      // both of them tick one, both permanent.
+      // Never commit while nothing has scrolled out (plainWindowStartMs === 0): committed text is
+      // never re-decoded, so the first tick's few hundred ms of speech would be frozen in for good.
       const anyAudioScrolledOut = plainWindowStartMs > 0
       if (
         anyAudioScrolledOut &&
@@ -701,53 +454,41 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
       const samples = sliceTrailingWindow(
         session.recentChunks,
         recentChunksStartMs,
-        session.sampleRate,
+        PCM_SAMPLE_RATE,
         windowStartMs,
         tickAudioMs
       )
 
       if (this.isSilentBuffer(samples)) {
-        // Don't waste a model call (and risk a hallucinated "transcript")
-        // on a buffer that's empty or near-silent - almost always means the
-        // capture path isn't actually delivering mic audio (see
-        // useAudioCapture / pcm-worklet-processor.js). Tell the renderer
-        // instead of just going quiet.
+        // No model call on an empty or near-silent buffer (it would hallucinate a transcript);
+        // tell the renderer instead.
         this.emitError(
           session.id,
-          new NoAudioError('No audio detected - the microphone signal is silent.')
+          new NoAudioError('No audio detected - the microphone signal is silent.'),
+          session.loggedErrors
         )
         return
       }
 
       const committedTextAtStart = session.committedText
-      const windowText = await this.transcribeSamplesStreaming(session, samples, (streamed) => {
-        // An empty window transcript is not an update, it is an absence of
-        // one, and `stitchTranscript(committed, '')` returns `committed` -
-        // so showing it would rewind the live transcript to the last commit
-        // boundary, visibly deleting every word since. The recogniser
-        // returns '' for any window it cannot decode (a pause, a cough, a
-        // breath), all of which pass the RMS silence guard above.
+      const windowText = await this.transcribeSamplesStreaming(samples, (streamed) => {
+        // An empty window is not an update: stitching '' returns `committed` and would rewind the
+        // live transcript. The recogniser returns '' for pauses, coughs and breaths that pass the RMS guard.
         if (!streamed) return
         const merged = stitchTranscript(committedTextAtStart, streamed)
         session.lastTranscript = merged
         this.emitter.emit('partial', session.id, merged)
       })
-      // Same reason, and this half is the one that did lasting damage: on an
-      // empty window this used to set `lastTickMergedText` to the committed
-      // text alone while still advancing `lastTickAudioMs` to `tickAudioMs`.
-      // The next commit then promoted that pair together - a boundary that
-      // says "text up to here is final" attached to text that stops up to a
-      // whole window earlier. Everything in between was dropped from the
-      // teleprompter permanently, because committed text is never re-decoded.
-      //
-      // A window that decoded to nothing teaches us nothing about where the
-      // transcript has got to, so it leaves the commit candidate alone.
+      // Likewise an empty window must not advance `lastTickAudioMs`: the next commit would pair a
+      // boundary with text that stops short of it, dropping everything between for good.
       if (windowText) {
         session.lastTickMergedText = stitchTranscript(committedTextAtStart, windowText)
         session.lastTickAudioMs = tickAudioMs
       }
     } catch (err) {
-      this.emitError(session.id, err)
+      // A tick failing after `endSession` is logged but not announced: the renderer would read it
+      // as the final pass failing (see useOverlayPushToTalk).
+      this.emitError(session.id, err, session.loggedErrors, !session.ended)
     } finally {
       session.partialInFlight = false
       session.lastPartialCompletionAtMs = this.now()
@@ -758,21 +499,15 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
     return samples.length === 0 || computeRms(samples) < SILENCE_RMS_THRESHOLD
   }
 
-  /**
-   * Best-effort: writes the session's fully accumulated PCM as a WAV file
-   * to `debugAudioDir`, gated on BLURT_DEBUG_AUDIO=1. Lets a human check
-   * exactly what audio the model was (or wasn't) asked to transcribe -
-   * cheap enough to always compile in, and a no-op unless explicitly
-   * enabled.
-   */
-  private async maybeDumpDebugWav(samples: Int16Array, sampleRate: number): Promise<void> {
+  /** Best-effort: writes the session's PCM to `debugAudioDir` as a WAV when BLURT_DEBUG_AUDIO=1; otherwise a no-op. */
+  private async maybeDumpDebugWav(samples: Int16Array): Promise<void> {
     const dir = this.options.debugAudioDir
     if (process.env[DEBUG_AUDIO_ENV_VAR] !== '1' || !dir) return
     try {
       await fsPromises.mkdir(dir, { recursive: true })
       const n = ++this.debugSessionCounter
       const filePath = path.join(dir, `session-${n}.wav`)
-      await fsPromises.writeFile(filePath, pcm16ToWavBuffer(samples, sampleRate))
+      await fsPromises.writeFile(filePath, pcm16ToWavBuffer(samples))
       log.info(
         `litertBackend: ${DEBUG_AUDIO_ENV_VAR} wrote ${filePath} ` +
           `(${samples.length} samples, rms=${computeRms(samples).toFixed(1)})`
@@ -791,44 +526,25 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
     session.ended = true
     this.sessions.delete(sessionId)
 
-    // The two ways a session can end without the model ever being called
-    // look identical from outside (an empty transcript) but mean completely
-    // different things, so they are logged apart. This one: not a single
-    // PCM chunk was ever pushed, so capture never delivered anything.
+    // Logged apart from the silent-buffer case below: here no chunk was ever pushed.
     if (!session.hasAudio) {
       log.warn(`litertBackend: session ${sessionId} ended with no audio at all (no chunks pushed)`)
       return session.lastTranscript
     }
 
-    // Wait for any in-flight partial tick to finish rather than racing it -
-    // both would hit the same session-less sidecar endpoint concurrently
-    // otherwise. Bounded by requestTimeoutMs so a stuck tick can't hang
-    // endSession forever.
-    //
-    // Every session then pays for a fresh pass over the whole buffer below
-    // (`transcribeWholeBuffer`, one request or several), including short
-    // ones. There used to be a short-session shortcut that reused an
-    // already-in-flight tick's result instead, on the grounds that it
-    // covered the same audio a fresh pass would. That stopped being true
-    // when ticks and the final pass stopped being the same model: a tick
-    // sees only its rolling window (see runPartialTranscription), so reusing
-    // one would hand back a window's worth of text as if it were the whole
-    // dictation. Noted here because the shortcut is tempting on latency
-    // grounds and the reason it is gone is not visible from the code.
+    // Wait for any in-flight tick rather than race it (bounded by requestTimeoutMs). Every session
+    // then does a fresh whole-buffer pass, even short ones: reusing an in-flight tick's result would
+    // return only its rolling window as if it were the whole dictation.
     const deadline = Date.now() + this.requestTimeoutMs
     while (session.partialInFlight && Date.now() < deadline) {
       await sleep(50)
     }
 
     const samples = concatInt16(session.chunks)
-    void this.maybeDumpDebugWav(samples, session.sampleRate)
+    void this.maybeDumpDebugWav(samples)
 
-    // ...and this one: audio arrived, but every sample of it was at or near
-    // digital silence. Logging the measured RMS alongside the threshold is
-    // what makes a "nothing happened" report diagnosable at all: an rms of
-    // ~0 means the capture device is delivering silence (muted, or the
-    // wrong input selected), while an rms comfortably above the threshold
-    // would mean this guard is the thing that is wrong.
+    // Audio arrived but was all near-silent. The logged RMS makes this diagnosable: ~0 means the
+    // capture device is muted or the wrong input; well above the threshold would mean this guard is wrong.
     if (this.isSilentBuffer(samples)) {
       log.warn(
         `litertBackend: session ${sessionId} buffer judged silent - skipping the model call ` +
@@ -837,19 +553,58 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
       return ''
     }
 
+    // What the ticks produced and how much audio it covers, taken before the final pass runs: a
+    // final pass that dies on segment 3 of 5 leaves only the first segments' text, whereas the ticks
+    // run to the last tick. `lastTickAudioMs` moves in lockstep with `lastTranscript`.
+    const live = { text: session.lastTranscript, coveredMs: session.lastTickAudioMs }
+    const partialFinal = { text: '', coveredMs: 0 }
+
     try {
-      // Streams the final transcription in the exact same way (and over the
-      // same 'partial' event) as a mid-recording tick - the session is
-      // already marked `ended` so this is unambiguously the last update the
-      // renderer will see for it, rather than needing a separate IPC event
-      // just for "the final one is streaming too".
-      return await this.transcribeWholeBuffer(session, samples, (text) => {
-        session.lastTranscript = text
+      // Streams over the same 'partial' event as a tick; the session is already `ended`, so this is
+      // the renderer's last update for it.
+      return await this.transcribeWholeBuffer(samples, (text, coveredMs) => {
+        partialFinal.text = text
+        partialFinal.coveredMs = coveredMs
         this.emitter.emit('partial', session.id, text)
       })
     } catch (err) {
+      // A failed pass is a degraded result or no result. Return whichever of the final pass's
+      // partial text and the ticks' text covers more audio (not text length; ties go to the final
+      // pass), with the failure reported beside it. An empty transcript would read as "nobody
+      // spoke", so that rejects; so does a fragment under MIN_FALLBACK_COVERAGE, since the caller
+      // would paste it.
+      const error = toBackendError(err)
+      const useFinal = partialFinal.text !== '' && partialFinal.coveredMs >= live.coveredMs
+      const returned = useFinal ? partialFinal : live
+      const secs = (ms: number): string => `${(ms / 1000).toFixed(1)}s`
+      const rejection = err instanceof Error ? err : new Error(error.message)
+      if (!returned.text) {
+        log.error(
+          `litertBackend: session ${sessionId} final transcription failed (${error.code}): ` +
+            `${error.message} - no transcript from the final pass or the live ticks to fall back on, rejecting`
+        )
+        throw rejection
+      }
+      if (returned.coveredMs < session.totalAudioMs * MIN_FALLBACK_COVERAGE) {
+        log.error(
+          `litertBackend: session ${sessionId} final transcription failed (${error.code}): ` +
+            `${error.message} - the best fallback, the ${useFinal ? 'partial final-pass' : 'live'} ` +
+            `transcript, covers only ${secs(returned.coveredMs)} of ${secs(session.totalAudioMs)} ` +
+            `(under ${MIN_FALLBACK_COVERAGE * 100}%), rejecting rather than return a fragment`
+        )
+        throw rejection
+      }
       this.emitError(sessionId, err)
-      return session.lastTranscript
+      const other = useFinal ? live : partialFinal
+      const reason = !other.text
+        ? `the ${useFinal ? 'live ticks' : 'final pass'} had produced no text`
+        : `the ${useFinal ? 'live' : 'partial final-pass'} transcript covers only ${secs(other.coveredMs)}`
+      log.warn(
+        `litertBackend: session ${sessionId} final pass failed (${error.code}) - returning the ` +
+          `${useFinal ? 'partial final-pass' : 'live'} transcript (${returned.text.length} chars, ` +
+          `covers ${secs(returned.coveredMs)} of ${secs(session.totalAudioMs)}) because ${reason}`
+      )
+      return returned.text
     }
   }
 
@@ -868,27 +623,38 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
     return () => this.emitter.off('session-error', listener)
   }
 
-  private emitError(sessionId: string, err: unknown): void {
-    this.emitter.emit('session-error', sessionId, toBackendError(err))
+  /**
+   * Reports a session failure to the renderer and main.log. The renderer hears every one; with
+   * `alreadyLogged` the log gets each distinct failure once, since a tick retries every few
+   * hundred ms. `notify: false` logs without emitting.
+   */
+  private emitError(
+    sessionId: string,
+    err: unknown,
+    alreadyLogged?: Set<string>,
+    notify = true
+  ): void {
+    const error = toBackendError(err)
+    const key = `${error.code}: ${error.message}`
+    if (!alreadyLogged?.has(key)) {
+      alreadyLogged?.add(key)
+      // Silence is routine mid-dictation (a pause before the first word); a
+      // failed request is not.
+      const write = error.code === 'no_audio' ? log.warn : log.error
+      write(`litertBackend: session ${sessionId} error (${error.code}): ${error.message}`)
+    }
+    if (notify) this.emitter.emit('session-error', sessionId, error)
   }
 
   /**
-   * Cleans dictated text, in as many requests as it takes.
-   *
-   * Long dictations do not fit in one: the model's context holds the prompt,
-   * the text and the reply together, so past a few thousand characters a
-   * single request is rejected outright and the whole dictation comes back
-   * empty (see textChunker.ts for the measured failure). Text over the limit
-   * is split at sentence boundaries and each piece cleaned on its own, which
-   * cleanup can afford - every decision it makes is local to the sentence
-   * it is in.
+   * Cleans dictated text in as many requests as it takes: the context holds prompt, text and reply,
+   * so past a few thousand characters one request is rejected (see textChunker.ts). Over-limit text
+   * is split at sentence boundaries and cleaned piecewise.
    */
   async cleanup(text: string, operationId?: string): Promise<string> {
     if (isBlank(text)) return this.refuseBlankRewrite('cleanup')
 
-    // A repeated phrase is collapsed before the model sees it - see
-    // repeatedPhrases.ts for the dictation that flipped meaning when the
-    // model was left to do this itself.
+    // Collapse repeated phrases before the model sees them (see repeatedPhrases.ts).
     const chunks = splitForCleanup(collapseRepeatedPhrases(text))
     if (chunks.length > 1) {
       log.info(
@@ -902,15 +668,10 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
       const request = buildCleanupRequest({
         model: this.options.modelId,
         text: chunk,
-        // Spellings only. A `heard -> wanted` correction has already been
-        // applied to the transcript by the time this runs, and putting it in
-        // the prompt as well would spend budget telling the model to fix
-        // something that is no longer there.
+        // Spellings only: `heard -> wanted` corrections were already applied to the transcript.
         vocabulary: this.vocabulary().spellings
       })
-      // Each chunk streams on top of the ones already done, so a long
-      // dictation fills the screen in as it is cleaned rather than showing
-      // only the piece currently in flight.
+      // Each chunk streams on top of the ones already done.
       const done = cleaned.join(' ')
       const prefix = done ? `${done} ` : ''
       cleaned.push(await this.runStreamingRequest(request, operationId, prefix))
@@ -930,35 +691,17 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
     return this.runStreamingRequest(request, operationId)
   }
 
-  /**
-   * The shared "there is nothing to rewrite" exit for cleanup/transform/
-   * voiceEdit. Returns '' - the only honest rewrite of nothing - and logs,
-   * because a blank reaching here means an upstream caller should have
-   * stopped earlier (see the guards in useDictationSession/
-   * useOverlayPushToTalk) and that is worth seeing in main.log.
-   */
+  /** The shared exit for cleanup/transform/voiceEdit given nothing to rewrite: returns '' and logs, since an upstream guard should have stopped it. */
   private refuseBlankRewrite(operation: string): string {
-    // log.warn, not console.warn: this used to be the latter, which reaches
-    // main.log only in dev (see log.ts's `mirrorToConsole`) and therefore
-    // nowhere at all in a packaged build - i.e. exactly the builds where the
-    // comment above's "worth seeing in main.log" mattered.
+    // log.warn, not console.warn: the latter reaches main.log only in dev.
     log.warn(`litertBackend: ${operation} input was blank - returning '' without a model call`)
     return ''
   }
 
   /**
-   * Runs a chat-completions request to completion, optionally streaming
-   * throttled progress out via the 'text-stream-progress' event (see
-   * `onTextStreamProgress`) as the response arrives - used by
-   * cleanup/transform/voiceEdit, all of which share the same "rewrite this
-   * text" shape. Skips the throttled emitter entirely when no
-   * `operationId` is given (nothing is listening for it).
-   *
-   * `streamPrefix` is text already finished by an earlier request in the same
-   * operation - prepended to everything streamed out, so a multi-request
-   * cleanup reads as one growing document rather than restarting from blank
-   * at each chunk. It is not part of the return value, which is only ever
-   * this request's own reply.
+   * Runs a chat-completions request, streaming throttled progress over 'text-stream-progress' when
+   * `operationId` is given. `streamPrefix` is text already finished by earlier requests in the same
+   * operation, prepended to what is streamed (not to the return value).
    */
   private async runStreamingRequest(
     request: ChatCompletionRequestBody,
@@ -974,33 +717,43 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
       intervalMs: this.streamThrottleMs,
       emit: (text) => this.emitter.emit('text-stream-progress', operationId, text)
     })
-    const raw = await this.enqueue(() =>
-      this.chatCompletion(request, (accumulated) =>
-        throttled.push(streamPrefix + stripModelPreamble(accumulated))
+    try {
+      const raw = await this.enqueue(() =>
+        this.chatCompletion(request, (accumulated) =>
+          throttled.push(streamPrefix + stripModelPreamble(accumulated))
+        )
       )
-    )
-    const text = stripModelPreamble(raw)
-    throttled.flush(streamPrefix + text)
-    return text
+      const text = stripModelPreamble(raw)
+      throttled.flush(streamPrefix + text)
+      return text
+    } finally {
+      // Cancels a trailing emit a failed request may have left scheduled; no-op after `flush`.
+      throttled.cancel()
+    }
   }
 
   /**
-   * Sends a chat-completions request and returns the full assistant reply.
-   * Always requests `stream: true` (per the design's SSE-first approach)
-   * but defensively falls back to parsing a plain JSON body if the server
-   * doesn't actually stream (e.g. content-type isn't text/event-stream) -
-   * see litertWire.ts's guards. `onProgress`, if given, is called with the
-   * accumulated (not yet preamble-stripped) text after every SSE chunk -
-   * a no-op when the server falls back to the non-streaming JSON path,
-   * since there's nothing incremental to report there.
+   * Sends a chat-completions request (`stream: true`, falling back to a plain JSON body if the
+   * server does not stream) and returns the full reply. `onProgress` gets the accumulated,
+   * not-yet-preamble-stripped text per SSE chunk.
+   *
+   * `requestTimeoutMs` bounds silence, not the whole response: it is re-armed on every chunk, so a
+   * long cleanup on CPU (~16 tok/s) is not cut off while the server is still producing.
    */
   private async chatCompletion(
     body: ChatCompletionRequestBody,
     onProgress?: (accumulatedText: string) => void
   ): Promise<string> {
-    const baseUrl = this.options.getBaseUrl()
+    const baseUrl = this.currentBaseUrl()
     const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs)
+    const abort = (): void => controller.abort()
+    let timer = setTimeout(abort, this.requestTimeoutMs)
+    const rearmTimeout = (): void => {
+      clearTimeout(timer)
+      timer = setTimeout(abort, this.requestTimeoutMs)
+    }
+    const timedOut = (): TimeoutBackendError =>
+      new TimeoutBackendError(`Sidecar request timed out after ${this.requestTimeoutMs}ms`)
 
     let res: Response
     try {
@@ -1012,9 +765,7 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
       })
     } catch (err) {
       clearTimeout(timer)
-      if (err instanceof Error && err.name === 'AbortError') {
-        throw new TimeoutBackendError(`Sidecar request timed out after ${this.requestTimeoutMs}ms`)
-      }
+      if (err instanceof Error && err.name === 'AbortError') throw timedOut()
       throw new SidecarUnreachableError(
         `Could not reach the LiteRT-LM sidecar at ${baseUrl}: ${
           err instanceof Error ? err.message : String(err)
@@ -1042,7 +793,12 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
         return content
       }
 
-      return await this.readSSEStream(res, onProgress)
+      return await this.readSSEStream(res, onProgress, rearmTimeout)
+    } catch (err) {
+      // Only our timer aborts, so any abort is a timeout however it surfaced (a mid-body
+      // AbortError, or `safeText` swallowing it into an empty body).
+      if (controller.signal.aborted) throw timedOut()
+      throw err
     } finally {
       clearTimeout(timer)
     }
@@ -1050,7 +806,9 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
 
   private async readSSEStream(
     res: Response,
-    onProgress?: (accumulatedText: string) => void
+    onProgress?: (accumulatedText: string) => void,
+    /** Called after every chunk read - see `chatCompletion`'s timeout note. */
+    onActivity?: () => void
   ): Promise<string> {
     const reader = res.body!.getReader()
     const decoder = new TextDecoder()
@@ -1060,6 +818,7 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
     for (;;) {
       const { value, done } = await reader.read()
       if (done) break
+      onActivity?.()
       buffered += decoder.decode(value, { stream: true })
 
       const { events, remainder } = parseSSEBuffer(buffered)

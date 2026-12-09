@@ -46,6 +46,11 @@
   outline: none;
 }
 
+.history-screen__error {
+  color: var(--color-danger);
+  font-size: 12px;
+}
+
 .history-screen__empty {
   color: var(--color-text-faint);
   font-size: 14px;

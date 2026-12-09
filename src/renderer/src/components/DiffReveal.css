@@ -24,7 +24,7 @@
   --diff-collapse-delay: calc(var(--diff-fade-delay) + var(--diff-fade-duration));
   /* Lets `width: auto` interpolate to `width: 0`. Without it the collapse
      below jumps straight to zero instead of easing. Chromium 129+; Electron
-     39 ships 142. */
+     45 ships 156. */
   interpolate-size: allow-keywords;
 }
 

@@ -11,16 +11,30 @@ npm install
 npm run dev          # electron-vite dev server + Electron, with HMR
 ```
 
-`npm run dev` starts the app in dev mode against whatever backend settings are already saved (or
-the defaults, on a fresh checkout). It does not install Python for you, but it is not otherwise
+`npm install` also fetches the Electron binary: `postinstall` ends with `install-electron`, because
+the `electron` package stopped downloading it itself at install time in Electron 42, and
+`electron-vite dev` / `preview` launch that binary directly (they fail with "Electron uninstall"
+if it is missing). If you installed with `--ignore-scripts`, run `npx install-electron` before
+`npm run dev`.
+
+`npm run dev` starts the app in dev mode against whatever settings are already saved (or the
+defaults, on a fresh checkout). It does not install Python for you, but it is not otherwise
 hands-off: `ensureRuntime` in `src/main/index.ts` has no dev-mode exemption, so on Windows and
 macOS a fresh checkout runs the same first-run setup a packaged build does, creating the app's own
 virtualenv and installing the pinned `litert-lm` into it on first launch. On Linux and WSL that
-step is skipped entirely (see `isRuntimeManagedPlatform`) and the sidecar command has to be
-pointed at an interpreter by hand in Settings. See [WINDOWS.md](WINDOWS.md) or
-[MACOS.md](MACOS.md) for the full from-source setup (Python, `litert-lm`, model import) if you
-need a real backend running while developing.
+step is skipped (see `isRuntimeManagedPlatform`) and the engine runs on the interpreter at
+`.runtime/venv/bin/python` in the repo, or on whatever `BLURT_PYTHON` points at. Build that venv
+once with the pinned packages (`runtimePipSpecs` in `src/main/runtime/venvResolver.ts`):
 
+```sh
+python3.11 -m venv .runtime/venv
+.runtime/venv/bin/pip install litert-lm==0.14.0 onnxruntime==1.24.4 onnx-asr==0.12.0 'numpy>=2.0'
+```
+
+If neither interpreter exists the status pill reads "The engine runtime is missing." and the log
+line names the path it looked for. See [WINDOWS.md](WINDOWS.md) or [MACOS.md](MACOS.md) for the
+full from-source setup (Python, `litert-lm`, a model) if you need a real backend running while
+developing.
 Other useful scripts:
 
 ```sh
@@ -110,7 +124,8 @@ src/
                                  downloaded
     runtime/
       venvResolver.ts           Resolves the packaged app's self-managed Python venv location
-      firstRunSetup.ts          Finds Python 3.10+, creates the venv, pip-installs litert-lm
+      firstRunSetup.ts          Finds Python 3.11+, creates the venv, pip-installs the pinned
+                                runtime packages (litert-lm, ONNX Runtime, onnx-asr, numpy)
       setupWindow.ts            The first-run setup screen shown while that runs
     pushToTalk/
       keyMap.ts                 Key-id <-> uiohook keycode table, debounce predicate (pure)
@@ -123,13 +138,15 @@ src/
       litertBackend.ts          InferenceBackend backed by a LiteRT-LM sidecar (HTTP/SSE)
       streamThrottle.ts          ThrottledTextEmitter: batches a growing streamed-text callback
                                  down to ~100ms ticks - see "Streaming partials" below
-      sidecar.ts                 Spawns/monitors the litert-lm serve process (or points at an
-                                 external one), health-checks it, restarts with backoff
-      portGuard.ts                Refuses to spawn a managed sidecar on a port a foreign,
-                                 unidentified process already occupies
+      sidecar.ts                 Spawns/monitors the serve_gpu.py engine process on a port the OS
+                                 picks per spawn, health-checks it, restarts with backoff
       gpuWrapperPath.ts           Resolves the absolute path to resources/serve_gpu.py, in dev
                                  and packaged builds alike
       modelManager.ts            Downloads .litertlm models from HuggingFace, tracks progress
+      downloadFile.ts            The one download loop both managers use: .part + Range resume,
+                                 throttled progress, byte-count check before the rename
+      recognizerManager.ts       Downloads the Parakeet speech recogniser (~661 MB) from
+                                 HuggingFace on the first backend start that needs it
       backendController.ts       Builds the active InferenceBackend from settings and hot-swaps
                                  it when backend/model/sidecar settings change
     store/
@@ -190,12 +207,8 @@ Everything the app needs from "the AI" goes through one interface, defined in
 export type AudioChunk = Int16Array
 export type TransformMode = 'keypoints' | 'formal' | 'short' | 'long'
 
-export interface StartSessionOptions {
-  sampleRate?: number
-}
-
 export interface InferenceBackend {
-  startSession(opts?: StartSessionOptions): Promise<string>
+  startSession(): Promise<string>
   pushAudio(sessionId: string, chunk: AudioChunk): void
   endSession(sessionId: string): Promise<string>
   onPartialTranscript(listener: (sessionId: string, text: string) => void): () => void
@@ -214,15 +227,15 @@ wired to the concrete backend instance in `src/main/ipc/backendIpc.ts`.
 
 `LitertBackend` (`src/main/backend/litertBackend.ts`) is the only implementation, built and
 (re)constructed by `BackendController` (`src/main/backend/backendController.ts`) whenever
-model/sidecar settings change (see "The real backend: LiteRT-LM" below). If it fails to start (bad
-sidecar command, model not downloaded, sidecar crashed past its restart budget, ...),
+model settings change (see "The real backend: LiteRT-LM" below). If it fails to start (missing
+runtime, model not downloaded, sidecar crashed past its restart budget, ...),
 `BackendController` swaps in `UnavailableBackend` (defined alongside it). Every method rejects with
 a clear message rather than silently degrading to fake output, so the status pill and any
 in-flight call both surface the failure honestly.
 
 The renderer captures 16kHz mono PCM16 via an AudioWorklet, with no fallback path (if it's
 unavailable, capture fails visibly instead), and forwards raw chunks over IPC as
-`AudioChunkPayload` (`{ buffer, sampleRate }`), which `backendIpc.ts` converts to `Int16Array`
+`AudioChunkPayload` (`{ buffer }`), which `backendIpc.ts` converts to `Int16Array`
 before calling `pushAudio`.
 
 ## Streaming partials + the cleanup diff-reveal
@@ -291,7 +304,7 @@ re-implementing an FFI binding.
 ### Architecture
 
 ```
-Settings (modelId, sidecar.*)
+Settings (modelId)
         |
         v
 BackendController (src/main/backend/backendController.ts)
@@ -301,11 +314,11 @@ BackendController (src/main/backend/backendController.ts)
         |
         v
 Sidecar (src/main/backend/sidecar.ts)          ModelManager (src/main/backend/modelManager.ts)
-  - 'managed': spawns `litert-lm serve ...`      - resolves + downloads .litertlm files from
-    from a configurable command template           HuggingFace, tracks progress, lists installed
-  - 'external': just points at a URL you gave it   models
+  - spawns `python serve_gpu.py serve --port 0`    - resolves + downloads .litertlm files from
+    directly (argv, no shell); the child reports     HuggingFace, tracks progress, lists installed
+    its port as `BLURT_PORT=<n>`                     models
   - polls GET /v1/models until ready, restarts
-    a managed process with backoff on crash
+    the process with backoff on crash
         |
         v
 LitertBackend (src/main/backend/litertBackend.ts)
@@ -353,11 +366,10 @@ Verified against a real `litert-lm` 0.14.0 pip install and a real Gemma 4 E2B mo
   `LitertBackend` funnels every outgoing request through one serial promise-chain queue for this
   reason rather than assuming the sidecar can service overlapping calls.
 - Model selection is per-request via the JSON body's `"model"` field, but that field must be the
-  **alias** the model was registered under via `litert-lm import <file> <alias>` (see
-  `ModelCatalogEntry.alias` in `src/shared/models.ts`), not this app's own `ModelId` (e.g.
+  **alias** the model's directory is named after, `$LITERT_LM_DIR/models/<alias>/model.litertlm`
+  (see `ModelCatalogEntry.alias` in `src/shared/models.ts`), not this app's own `ModelId` (e.g.
   `"gemma-4-e2b"`). `serve` itself takes no model-selection flag at all; `BackendController`
-  resolves the alias and imports the model (via `ModelManager.importModel`) before starting the
-  sidecar if it hasn't been already.
+  resolves the alias, and `ModelManager` downloads the model straight to that path.
 - `buildWarmupRequest` (`litertWire.ts`) builds a minimal throwaway completion used to force the
   lazy model load to happen right after the sidecar comes up (`LitertBackend.warmup()`, fired by
   `BackendController` once the sidecar is ready) instead of on the user's first real utterance. The
@@ -432,14 +444,19 @@ that`) exist. The prompt also tells the model that nonsense stays as written: me
   rather than building a second way back. An ordinary over-large-buffer failure is explicitly not
   matched — the device is fine there, and restarting for it would turn a recoverable error into
   an outage.
-- `portGuard.ts` refuses to spawn a managed sidecar on a port a foreign, unidentified process
-  already occupies, naming the PID in the error rather than silently trusting whatever answers
-  that port. A pid-file lets it recognize and reclaim a stale sidecar of its own left over from a
-  previous run that didn't shut down cleanly.
+- There is no port to configure, and nothing guards one. Every spawn (first start, crash restart,
+  the one-shot CPU retry) passes `--port 0`, so the OS picks a free port at bind time with no gap
+  between choosing and holding it, and the child reports it on stdout as `BLURT_PORT=<n>` right
+  after binding. `Sidecar.getBaseUrl()` is that port, and null while no child has announced one,
+  so `LitertBackend` (which asks on every request) always talks to the current child or fails
+  visibly, never to a stale port. Readiness needs our own child alive, its announced port
+  answering, and its `BLURT_EFFECTIVE_BACKEND` marker, so something else on the machine cannot be
+  mistaken for the engine. A stale child from a hard crash of Blurt exits on its own through
+  `serve_gpu.py`'s parent-pid watchdog, and a second Blurt is refused by the single-instance lock.
 
 ### GPU/CPU: observed, not requested
 
-There is no accelerator setting. The managed sidecar always runs `resources/serve_gpu.py`, which
+There is no accelerator setting. The sidecar always runs `resources/serve_gpu.py`, which
 puts the model on the GPU when the machine has a usable one and drops to CPU by itself when it
 doesn't (see `Accelerator` in `src/shared/types.ts` and `serve_gpu.py`'s own doc comment for the
 full mechanism). `sidecar.ts` parses an `BLURT_EFFECTIVE_BACKEND=gpu`/`=cpu` marker line the
@@ -451,18 +468,14 @@ rather than leaving the app permanently broken on a machine with a broken GPU st
 [WINDOWS.md](WINDOWS.md) for the full GPU deep-dive, including measured throughput on a real GPU
 and how the wrapper forces the backend in the first place.
 
-### Settings that control it
+### What controls it
 
-All under `Settings.sidecar` (`src/shared/types.ts`), editable from the Settings screen's
-Advanced section:
-
-| Setting                  | Meaning                                                                                                                                                                                                                                                                                                                                                                              |
-| ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `modelId`                | `'gemma-4-e2b' \| 'gemma-4-e4b' \| 'gemma-4-12b'`: which model `ModelManager` downloads/uses.                                                                                                                                                                                                                                                                                        |
-| `sidecar.mode`           | `'managed'` (app spawns the process) or `'external'` (you already have one running).                                                                                                                                                                                                                                                                                                 |
-| `sidecar.managedCommand` | Command template for managed mode. Default runs `resources/serve_gpu.py` through the resolved runtime venv's Python (`{venvPython}`/`{wrapperPath}` placeholders; see `venvResolver.ts`); `{port}` is substituted, then the whole thing is split into argv (quote-aware) and spawned directly (no shell). Only worth changing for a non-default `litert-lm` location or extra flags. |
-| `sidecar.externalUrl`    | Base URL for external mode, e.g. `http://127.0.0.1:9379` (litert-lm's real default port).                                                                                                                                                                                                                                                                                            |
-| `sidecar.port`           | Port used to build the local URL in managed mode, and substituted into `managedCommand`.                                                                                                                                                                                                                                                                                             |
+One setting: `Settings.modelId` (`'gemma-4-e2b' | 'gemma-4-e4b' | 'gemma-4-12b'`, see
+`src/shared/types.ts`), which model `ModelManager` downloads and the engine loads. Changing it
+rebuilds the backend. There is no command, URL or port to configure: Blurt always spawns its own
+engine, directly, on a port the OS picks. An old `settings.json` that still carries a `sidecar`
+section loads fine and the section is ignored. On Linux/WSL dev builds, `BLURT_PYTHON` picks the
+interpreter instead of `.runtime/venv/bin/python`.
 
 ### Model downloads
 
@@ -477,15 +490,18 @@ Advanced section:
 
 The actual `.litertlm` filename inside each repo is **resolved at download time** via
 `https://huggingface.co/api/models/<repo>` rather than hardcoded, then downloaded from that repo's
-`resolve/main/<filename>` URL and stored locally as `<userData>/models/<modelId>.litertlm`, so "is
-this installed" is a plain file-exists check, not a separate manifest. Downloads stream to a
-`.part` file and `rename()` into place only on success; if a `.part` file already exists, the next
-download attempt resumes via an HTTP `Range` request (falling back to a clean restart if the server
-doesn't honor it). Progress (bytes received/total, state) is pushed to the Settings screen over IPC
-as it downloads, including a final `'importing'` state (before `'done'`): once the file lands,
-`ModelManager` shells out to the real `litert-lm import <file> <alias>` CLI, pointed at
-`LITERT_LM_DIR=<userData>/litert-lm-home` (a sandbox entirely separate from your real
-`~/.litert-lm`), so the model is immediately servable by alias without a separate manual step.
+`resolve/main/<filename>` URL and stored locally as
+`<userData>/litert-lm-home/models/<alias>/model.litertlm` - exactly where `litert-lm import` would
+copy it, in a `LITERT_LM_DIR` sandbox entirely separate from your real `~/.litert-lm`. So there is
+one copy, it is servable the moment it lands, and "is this installed" is a plain file-exists check,
+not a separate manifest. Downloads go through one helper shared with the speech recogniser
+(`downloadFile.ts`): bytes stream to a `.part` file that is `rename()`d into place only once the
+byte count matches the response's Content-Length (a short download is an error and keeps its
+`.part`); if a `.part` already exists, the next attempt resumes via an HTTP `Range` request
+(falling back to a clean restart if the server doesn't honor it). Progress (bytes received/total,
+state) is pushed to the Settings screen over IPC as it downloads. The engine's own shader and
+weight caches land in the same `<alias>/` directory, which is why Delete removes the whole
+directory rather than just the model file.
 
 ## Push-to-talk overlay (system-wide hold-to-talk)
 
@@ -583,8 +599,10 @@ Under Electron's `app.getPath('userData')`:
   which transform (if any) produced it, word count, duration, WPM, timestamp)
 - `settings.json`: the `Settings` object (model id, sidecar config, auto-copy, custom vocabulary,
   hotkey accelerator, push-to-talk enable/key/auto-paste)
-- `models/<modelId>.litertlm`: downloaded model files; `models/<modelId>.litertlm.part` for an
-  in-progress or interrupted download
+- `litert-lm-home/models/<alias>/`: the engine's `LITERT_LM_DIR` - `model.litertlm` (the one copy
+  of a downloaded model), `model.litertlm.part` for an in-progress or interrupted download, and
+  the engine's shader/weight caches
+- `recognizer/`: the speech recogniser's ONNX files, downloaded once (see `recognizerManager.ts`)
 - `logs/main.log`: rotating main-process log (Settings has an "Open logs folder" button)
 
 ## Building a distributable
@@ -602,10 +620,11 @@ See [WINDOWS.md](WINDOWS.md) for the full build how-to, including the Visual Stu
 Releases exist to be auto-updated into, so the sequence matters more than it used to.
 
 1. Bump the version: `npm version <x.y.z> --no-git-tag-version`, and commit it as `Release x.y.z`.
-2. Push the commit, then push a matching `vx.y.z` tag.
-3. The tag triggers `.github/workflows/build-windows.yml`, which builds on a real Windows runner
-   and attaches three files to a **draft** GitHub release: the installer, `latest.yml`, and the
-   installer's `.blockmap`.
+2. Push the commit, then push a matching `vx.y.z` tag. The workflow fails immediately if the tag is
+   not exactly `v` plus the `package.json` version.
+3. The tag triggers `.github/workflows/build-windows.yml`, which runs CI's typecheck,
+   lint and tests, then builds on a real Windows runner and attaches three files to a **draft** GitHub
+   release: the installer, `latest.yml`, and the installer's `.blockmap`.
 4. Check the draft, then publish it. **Publishing is what ships the update.** Every installed copy
    of Blurt polls this repo's public `releases.atom`, which lists published releases only, so a
    draft is invisible to it until that moment.
@@ -631,9 +650,9 @@ reports that on screen rather than letting a Mac user watch a download that can 
 ## Known deviations / notes
 
 - The AudioWorklet capture path requests a 16kHz `AudioContext`; some browsers/OS audio stacks
-  ignore the requested sample rate and use the device default instead. `LitertBackend` doesn't
-  assume exactly 16kHz: it tags the WAV it builds (`pcm16ToWavBase64` in `litertWire.ts`) with
-  whatever sample rate `startSession`/the audio pipeline actually reported.
+  ignore the requested sample rate and use the device default instead, and the worklet resamples
+  whatever it is given to 16kHz. Every chunk past that point is assumed to be `PCM_SAMPLE_RATE`
+  (`src/shared/backend.ts`), which is also what the WAV `pcm16ToWavBase64` builds is tagged with.
 - `voiceEdit` has no dedicated screen mock-up in the original spec. It's exposed as a small
   text-command input on the Dictate screen so the full `InferenceBackend` contract is actually
   exercised by the UI, not just implemented.
@@ -641,4 +660,6 @@ reports that on screen rather than letting a Mac user watch a download that can 
   against the _old_ backend when settings change mid-call. It only stops accepting new work on the
   old instance and stops the old sidecar process once the new one is ready. A dictation session
   started just before a backend switch should still be allowed to finish naturally.
-- Auto-update is not implemented. New versions have to be downloaded and installed manually.
+- Auto-update is Windows-only. The macOS build is unsigned, so `describeUpdateSupport` reports it as
+  unsupported there and a Mac has to be updated by installing a newer build by hand (see "Cutting
+  a release").

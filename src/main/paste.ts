@@ -2,51 +2,34 @@ import { execFile, type ExecFileOptions } from 'child_process'
 import type { PasteOutcome } from '../shared/types'
 import { log } from './log'
 
-/** clipboard.writeText is the only bit of Electron's `clipboard` module this file needs - typed narrowly so tests can inject a fake. */
+/**
+ * The only part of Electron's `clipboard` used here, typed narrowly so tests can fake it.
+ * It returns a Promise since Electron 44, and `void | Promise<void>` stops callers
+ * dropping it and pasting before the clipboard holds the new text.
+ */
 export interface ClipboardLike {
-  writeText(text: string): void
+  writeText(text: string): void | Promise<void>
 }
 
 export type { PasteOutcome }
 
-/** Gives the physical key release (uiohook's keyup) time to fully settle before injecting Ctrl+V - see module doc comment. */
+/** Lets the push-to-talk key release settle before injecting the paste, so the app doesn't see Ctrl+Alt+V. */
 export const PASTE_SETTLE_MS = 150
 
 // --- Pure command/argument builders (unit-tested; the actual process spawn is not) ------------
 
 /**
- * The user is very likely still releasing (or just released) the
- * push-to-talk key when this runs - if that key were Alt or Ctrl, sending
- * Ctrl+V while it's still logically "down" would be received by the
- * target app as Ctrl+Alt+V or Ctrl+Ctrl+V. `PASTE_SETTLE_MS` plus (on
- * Windows) `SendKeys` sending literal `^v` from a fresh process, and (on
- * Linux) `xdotool --clearmodifiers`, are both mitigations for this - see
- * requirement 4 in the feature spec this file implements. macOS has no
- * equivalent mitigation: System Events' `keystroke ... using command down`
- * (see buildMacosOsascriptArgs) has no flag analogous to
- * `--clearmodifiers` that strips a still-physically-held modifier out of
- * the synthesized combo, so on darwin `PASTE_SETTLE_MS` alone carries the
- * weight that Windows and Linux split across two mechanisms. This is a real
- * gap, not a solved problem - it's called out here rather than implied to
- * have parity with the other two branches.
+ * The user may still be releasing a held Alt/Ctrl, which the target would read as Ctrl+Alt+V.
+ * Mitigations: `PASTE_SETTLE_MS`, a fresh `SendKeys` process on Windows, `--clearmodifiers` on
+ * Linux. macOS has no equivalent flag, so it relies on `PASTE_SETTLE_MS` alone (a real gap).
  */
 export function buildWindowsSendKeysCommand(): string {
   return "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('^v')"
 }
 
 /**
- * Full argv for the `powershell` invocation, including `-WindowStyle Hidden`.
- * This alone does NOT stop the initial conhost window flash/focus-steal -
- * `-WindowStyle Hidden` only affects the PowerShell host window itself,
- * decided *after* Windows has already created (and, without a GUI-subsystem
- * parent process, activated) a console for the child process. The real fix
- * is the `windowsHide: true` spawn option (see getInjectPasteExecOptions),
- * which asks Windows not to create that console window in the first place.
- * Both are applied together as defense in depth - see PASTE_SETTLE_MS doc
- * comment and the module-level bug this fixes: releasing the push-to-talk
- * key was stealing OS focus away from the target app at the exact moment
- * Ctrl+V needed to land, because the console window Node spawned for
- * `powershell` (with no windowsHide option previously) took foreground.
+ * Full powershell argv. `-WindowStyle Hidden` alone does not stop the console window
+ * stealing focus from the paste target; the real fix is `windowsHide: true` (see getInjectPasteExecOptions).
  */
 export function buildWindowsSendKeysArgs(): string[] {
   return [
@@ -59,12 +42,7 @@ export function buildWindowsSendKeysArgs(): string[] {
   ]
 }
 
-/**
- * `windowsHide: true` is the load-bearing part (see buildWindowsSendKeysArgs
- * doc comment) - it's a no-op on non-Windows platforms, so it's returned
- * unconditionally rather than gated, but only matters for win32's
- * `powershell` invocation.
- */
+/** `windowsHide: true` is load-bearing (see buildWindowsSendKeysArgs); a no-op off Windows, so not gated. */
 export function getInjectPasteExecOptions(): ExecFileOptions {
   return { windowsHide: true }
 }
@@ -74,17 +52,7 @@ export function buildLinuxXdotoolArgs(): string[] {
   return ['key', '--clearmodifiers', 'ctrl+v']
 }
 
-/**
- * macOS pastes with Cmd+V, not Ctrl+V. `osascript` driving System Events'
- * `keystroke` command is the standard way to synthesize that from outside
- * the target app. This has NOT been verified on real macOS hardware -
- * nobody on this project has a Mac to run it on yet - so treat the argv
- * shape as "should work per documented osascript/System Events behavior,"
- * not as observed fact. See the buildWindowsSendKeysCommand doc comment
- * above for why that matters more here than on the other two platforms:
- * there is no --clearmodifiers-equivalent flag for System Events, so
- * PASTE_SETTLE_MS is doing more of the work on darwin.
- */
+/** macOS pastes with Cmd+V via System Events. Unverified on real macOS hardware. */
 export function buildMacosOsascriptArgs(): string[] {
   return ['-e', 'tell application "System Events" to keystroke "v" using command down']
 }
@@ -119,12 +87,7 @@ export function checkXdotoolAvailable(): Promise<boolean> {
 
 // --- Paste injection dispatch ------------------------------------------------------------------
 
-/**
- * Attempts the injection directly - no pre-probing (e.g. checking xdotool is
- * on PATH first) to decide behavior ahead of time. If it's missing/fails,
- * the command just fails and that's what gets logged and reported; this
- * function is never used to silently change what the caller does.
- */
+/** Attempts the injection without pre-probing; a missing tool just fails and is logged and reported. */
 async function injectPasteReal(): Promise<void> {
   if (process.platform === 'win32') {
     await execFileAsync('powershell', buildWindowsSendKeysArgs(), getInjectPasteExecOptions())
@@ -163,31 +126,10 @@ const MACOS_ACCESSIBILITY_MESSAGE =
   'Security > Accessibility - the text is on your clipboard.'
 
 /**
- * Turns a raw injection-failure reason into the string shown to the user.
- * Every reason on every platform keeps the existing generic wording
- * UNCHANGED, with exactly one diagnosable exception: on darwin,
- * synthesizing a keystroke via System Events requires the app to hold the
- * Accessibility (TCC) permission, and without it `osascript` fails with a
- * message documented (by Apple, and widely reported by other tools that
- * script System Events) to contain "...is not allowed assistive access."
- * alongside error code -1719. That's the one failure mode here a user can
- * actually fix, so it gets a distinct, actionable message instead of the
- * generic "clipboard-only" one - see the module doc comment for why a
- * failure is never silently downgraded to a success.
- *
- * This has NOT been verified against a real unpermissioned run on macOS
- * hardware - nobody on this project has a Mac to test it on yet - so the
- * match is deliberately loose (case-insensitive substring on "assistive
- * access", OR the bare "-1719" code, rather than a single exact string) to
- * tolerate wording drift across macOS versions. Anything that doesn't match
- * still falls through to the same honest generic message every other
- * platform/reason gets, so a missed match fails safe rather than hiding a
- * real error.
- *
- * Takes `platform` as an explicit parameter (rather than reading
- * `process.platform` itself) so it stays a pure function - `process.platform`
- * can't be reassigned in a test without a defineProperty-based helper, and
- * this way its unit tests don't need one.
+ * Turns an injection failure into the user-facing string. The one actionable case is macOS
+ * without Accessibility permission (osascript reports "assistive access" / -1719), matched
+ * loosely because it is unverified on real hardware; anything else gets the generic message.
+ * `platform` is a parameter so it stays pure and testable.
  */
 export function describePasteFailure(platform: NodeJS.Platform, reason: string): string {
   const isMacosAccessibilityFailure =
@@ -199,16 +141,7 @@ export function describePasteFailure(platform: NodeJS.Platform, reason: string):
   return 'Paste failed. The text is on your clipboard.'
 }
 
-/**
- * The copy-only message shown when auto-paste is off - see copyAndPaste. The
- * keystroke that actually pastes differs by platform: Cmd+V on darwin,
- * Ctrl+V on win32/linux.
- *
- * Takes `platform` as an explicit parameter (rather than reading
- * `process.platform` itself) so it stays a pure function - `process.platform`
- * can't be reassigned in a test without a defineProperty-based helper, and
- * this way its unit tests don't need one.
- */
+/** Message shown when auto-paste is off; the paste key is Cmd+V on darwin, else Ctrl+V. */
 export function describeCopiedOnlyMessage(platform: NodeJS.Platform): string {
   if (platform === 'darwin') {
     return 'Copied. Press Cmd+V to paste.'
@@ -217,16 +150,9 @@ export function describeCopiedOnlyMessage(platform: NodeJS.Platform): string {
 }
 
 /**
- * Always copies `text` to the clipboard - that's the feature, and it always
- * happens first regardless of what follows. If `autoPasteEnabled`, waits
- * `PASTE_SETTLE_MS` (see doc comment above) then attempts to simulate the
- * platform's paste keystroke (Ctrl+V on win32/linux, Cmd+V on darwin) into
- * whatever window currently has OS focus - which, because the overlay
- * window is never focusable and shown via `showInactive()` (see
- * overlay.ts), should still be whatever app the user was dictating into. If
- * that injection attempt fails, this is reported as a real failure (not
- * silently downgraded to a "clipboard-only" success) - the text is still on
- * the clipboard, but auto-paste itself did not work.
+ * Always copies first, then (if enabled) waits `PASTE_SETTLE_MS` and injects the paste into
+ * the focused window (the overlay never takes focus). An injection failure is reported as a
+ * failure, not downgraded to a clipboard-only success.
  */
 export async function copyAndPaste(
   clipboard: ClipboardLike,
@@ -235,12 +161,11 @@ export async function copyAndPaste(
   injectPaste: () => Promise<void> = injectPasteReal
 ): Promise<PasteOutcome> {
   if (!text) {
-    // Deliberately does NOT write the empty string first - that would wipe
-    // whatever the user already had on their clipboard as the reward for a
-    // dictation that produced nothing.
+    // Don't write the empty string: it would wipe the user's existing clipboard.
     return { copied: false, pasted: false, message: 'Nothing to copy.' }
   }
-  clipboard.writeText(text)
+  // Awaited: the paste reads the clipboard, so Ctrl+V must not land first.
+  await clipboard.writeText(text)
   if (!autoPasteEnabled) {
     return { copied: true, pasted: false, message: describeCopiedOnlyMessage(process.platform) }
   }

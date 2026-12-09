@@ -10,8 +10,8 @@ import { DEFAULT_SETTINGS } from '../../shared/types'
  * (`{...defaults, ...parsed}`), so a nested object present in settings.json
  * replaces its default wholesale rather than being merged into it.
  *
- * The consequence is a quiet one: every key added to `pushToTalk` or
- * `sidecar` after a settings.json was written arrives as `undefined` for the
+ * The consequence is a quiet one: every key added to `pushToTalk` after a
+ * settings.json was written arrives as `undefined` for the
  * people who have been using Blurt longest, while reading correctly on a
  * fresh install. A new boolean is therefore off for them no matter what
  * DEFAULT_SETTINGS says, and its Settings toggle shows unchecked - which
@@ -50,21 +50,34 @@ describe('SettingsStore - defaults inside nested objects', () => {
   })
 
   /**
-   * The same hazard, and the one with teeth: `managedCommand` is the command
-   * line Blurt spawns. Filling a gap must never mean overwriting one the
-   * user (or a past version) wrote.
+   * Blurt used to have engine settings (a command, a URL, a port). A
+   * settings.json from then still carries them, and has to load as if they
+   * were not there - with everything else the user set intact.
    */
-  it('does not overwrite a sidecar command that is already there', () => {
-    writeSettings({ sidecar: { mode: 'managed', managedCommand: 'my-own-litert-lm serve' } })
+  it('loads a settings.json that still has the removed sidecar settings', () => {
+    writeSettings({
+      modelId: 'gemma-4-e4b',
+      runInBackground: false,
+      sidecar: {
+        mode: 'external',
+        managedCommand: 'my-own-litert-lm serve --port {port}',
+        externalUrl: 'http://127.0.0.1:9999',
+        port: 8123
+      }
+    })
+
     const settings = new SettingsStore(dir).get()
-    expect(settings.sidecar.managedCommand).toBe('my-own-litert-lm serve')
-    expect(settings.sidecar.port).toBe(DEFAULT_SETTINGS.sidecar.port)
+
+    expect(settings.modelId).toBe('gemma-4-e4b')
+    expect(settings.runInBackground).toBe(false)
+    expect(settings.hotkey).toBe(DEFAULT_SETTINGS.hotkey)
+    expect(settings).not.toHaveProperty('sidecar')
   })
 
   it('leaves a fresh install on the defaults', () => {
     const settings = new SettingsStore(dir).get()
     expect(settings.pushToTalk).toEqual(DEFAULT_SETTINGS.pushToTalk)
-    expect(settings.sidecar).toEqual(DEFAULT_SETTINGS.sidecar)
+    expect(settings).toEqual(DEFAULT_SETTINGS)
   })
 
   /**
@@ -79,5 +92,31 @@ describe('SettingsStore - defaults inside nested objects', () => {
     const onDisk = JSON.parse(readFileSync(filePath, 'utf-8'))
     expect(onDisk.pushToTalk.trailingSpace).toBe(DEFAULT_SETTINGS.pushToTalk.trailingSpace)
     expect(onDisk.runInBackground).toBe(false)
+  })
+})
+
+describe('SettingsStore - a write that fails', () => {
+  let dir: string
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'settingsstore-test-'))
+  })
+
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('throws instead of reporting settings that were never saved', () => {
+    // A regular file where userData should be, so the write cannot land.
+    writeFileSync(join(dir, 'blocked'), 'not a directory', 'utf-8')
+    const store = new SettingsStore(join(dir, 'blocked'))
+
+    expect(() => store.update({ runInBackground: false })).toThrow()
+    expect(store.get().runInBackground).toBe(DEFAULT_SETTINGS.runInBackground)
+  })
+
+  it('stays human-readable on disk', () => {
+    new SettingsStore(dir).update({ runInBackground: false })
+    expect(readFileSync(join(dir, 'settings.json'), 'utf-8')).toContain('\n  "runInBackground"')
   })
 })

@@ -1,11 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { UpdateStatus } from '@shared/updater'
 
-/**
- * Opens on 'checking' rather than 'idle' for the same reason
- * UpdateController does: 'idle' renders as "Blurt is up to date", and that
- * would be a claim made before the first status has even arrived.
- */
+/** Opens on 'checking', not 'idle' (which renders "up to date" before any status has arrived), as UpdateController does. */
 const INITIAL_STATUS: UpdateStatus = { state: 'checking' }
 
 /** Tracks the main process's self-update state, for the Settings screen's Updates row. */

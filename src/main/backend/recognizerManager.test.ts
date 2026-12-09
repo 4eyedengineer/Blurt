@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from 'fs'
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'fs'
 import { tmpdir } from 'os'
 import { join } from 'path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -7,7 +7,8 @@ vi.mock('../log', () => ({
   log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
 }))
 
-import { RECOGNIZER_FILES, RecognizerManager } from './recognizerManager'
+import { log } from '../log'
+import { RECOGNIZER_APPROX_BYTES, RECOGNIZER_FILES, RecognizerManager } from './recognizerManager'
 
 /**
  * A response body delivered in one chunk, with the content-length the caller
@@ -42,7 +43,7 @@ describe('RecognizerManager', () => {
     vi.unstubAllGlobals()
   })
 
-  it('downloads both files and reports ready', async () => {
+  it('downloads every file', async () => {
     fetchMock.mockImplementation(async (url: string) =>
       bodyResponse(
         url.includes('tokenizer') ? '{"vocab":1}' : url.includes('small.en') ? 'FINAL' : 'LIVE'
@@ -57,7 +58,6 @@ describe('RecognizerManager', () => {
       expect(existsSync(join(paths.modelDir, name))).toBe(true)
     }
     expect(manager.isInstalled()).toBe(true)
-    expect(manager.getStatus().state).toBe('ready')
   })
 
   it('does not download again when every file is already there', async () => {
@@ -80,9 +80,23 @@ describe('RecognizerManager', () => {
 
     await expect(manager.ensureDownloaded()).rejects.toThrow(/ended early/)
     expect(manager.isInstalled()).toBe(false)
-    // Not even as a leftover .part.
-    expect(readdirSync(manager.getPaths().modelDir)).toEqual([])
-    expect(manager.getStatus().state).toBe('error')
+    // Only the .part, kept so the next attempt can resume it.
+    expect(readdirSync(manager.getPaths().modelDir)).toEqual(['encoder-model.int8.onnx.part'])
+  })
+
+  it('resumes a .part the last attempt left, and finishes with the whole file', async () => {
+    const manager = new RecognizerManager(dir)
+    const modelDir = manager.getPaths().modelDir
+    writeFileSync(join(modelDir, 'encoder-model.int8.onnx.part'), 'BYT')
+    fetchMock.mockImplementation(async (_url: string, init: RequestInit) =>
+      new Headers(init.headers).get('range') === 'bytes=3-'
+        ? new Response('ES', { status: 206, headers: { 'content-length': '2' } })
+        : bodyResponse('BYTES')
+    )
+
+    await manager.ensureDownloaded()
+
+    expect(readFileSync(join(modelDir, 'encoder-model.int8.onnx'), 'utf8')).toBe('BYTES')
   })
 
   /**
@@ -102,12 +116,17 @@ describe('RecognizerManager', () => {
     expect(manager.isInstalled()).toBe(false)
   })
 
-  it('reports a short, user-facing reason rather than the HTTP detail', async () => {
+  it('logs a failure as one line naming the cause', async () => {
     fetchMock.mockImplementation(async () => new Response('nope', { status: 500 }))
     const manager = new RecognizerManager(dir)
 
     await expect(manager.ensureDownloaded()).rejects.toThrow(/500/)
-    expect(manager.getStatus().error).toBe('Could not download the speech recognition model.')
+    expect(
+      vi
+        .mocked(log.error)
+        .mock.calls.map((c) => String(c[0]))
+        .join('\n')
+    ).toMatch(/recognizer: download failed: Download failed \(HTTP 500\)/)
   })
 
   /** Two callers (a rebuild and a retry) must share one download, not race on the same .part file. */
@@ -122,15 +141,43 @@ describe('RecognizerManager', () => {
     expect(fetchMock).toHaveBeenCalledTimes(RECOGNIZER_FILES.length)
   })
 
-  it('reports download progress for the weights', async () => {
+  it('reports whole-percent progress against the full set, once per change', async () => {
+    // 2% of the set in the first file; the rest are token-sized.
+    const firstFile = 'x'.repeat(Math.ceil(RECOGNIZER_APPROX_BYTES * 0.02))
+    fetchMock.mockImplementation(async (url: string) =>
+      bodyResponse(url.includes(RECOGNIZER_FILES[0]) ? firstFile : 'BYTES')
+    )
+    const manager = new RecognizerManager(dir)
+    const percents: number[] = []
+
+    await manager.ensureDownloaded((percent) => percents.push(percent))
+
+    expect(percents).toEqual([0, 2])
+  })
+
+  it('tells every caller sharing a download about its progress, and stops telling them once it ends', async () => {
     fetchMock.mockImplementation(async () => bodyResponse('BYTES'))
     const manager = new RecognizerManager(dir)
-    const states: string[] = []
-    manager.on('status', (s) => states.push(s.state))
+    const first: number[] = []
+    const second: number[] = []
 
-    await manager.ensureDownloaded()
+    await Promise.all([
+      manager.ensureDownloaded((p) => first.push(p)),
+      manager.ensureDownloaded((p) => second.push(p))
+    ])
 
-    expect(states).toContain('downloading')
-    expect(states[states.length - 1]).toBe('ready')
+    expect(first).toEqual([0])
+    expect(second).toEqual([0])
+    expect(manager.isInstalled()).toBe(true)
+  })
+
+  it('does not report progress when nothing needs downloading', async () => {
+    const manager = new RecognizerManager(dir)
+    for (const name of RECOGNIZER_FILES) writeFileSync(join(manager.getPaths().modelDir, name), 'x')
+    const onProgress = vi.fn()
+
+    await manager.ensureDownloaded(onProgress)
+
+    expect(onProgress).not.toHaveBeenCalled()
   })
 })

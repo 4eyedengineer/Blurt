@@ -2,7 +2,7 @@ import { ipcMain, shell } from 'electron'
 import { IPC } from '../../shared/ipc-channels'
 import { getLogsDir, log } from '../log'
 
-/** Renderer-side failures (audio capture) have no main-process log call site of their own - this is the one IPC hop for them. */
+/** The one IPC hop for renderer-side failures (audio capture), which have no main-process call site. */
 export function registerLogIpc(userDataDir: string): void {
   ipcMain.on(IPC.log.rendererError, (_event, line: string) => {
     log.error(`renderer: ${line}`)

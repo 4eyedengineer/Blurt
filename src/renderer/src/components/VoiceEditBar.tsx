@@ -6,11 +6,7 @@ interface VoiceEditBarProps {
   disabled?: boolean
   /** True while a spoken instruction is being captured - see DictationPhase 'command-recording'. */
   recording?: boolean
-  /**
-   * The spoken instruction as recognized so far, mirrored into the input as
-   * the user speaks. Empty when nothing has been spoken, or once an edit has
-   * been applied.
-   */
+  /** The spoken instruction as recognized so far, mirrored into the input as the user speaks. Empty once an edit has been applied. */
   spokenCommand?: string
   /** Starts/stops capturing a spoken instruction. When omitted, the mic button is not rendered at all. */
   onToggleRecording?: () => void
@@ -18,15 +14,9 @@ interface VoiceEditBarProps {
 }
 
 /**
- * The instruction bar: describe an edit ("replace foo with bar", "delete the
- * last sentence") and it is applied to the transcript.
- *
- * The instruction can be typed or spoken. Speaking runs through exactly the
- * same capture and transcription path as dictation itself, and the
- * recognized wording lands in this input rather than being applied straight
- * away - a misheard instruction rewrites the user's text with no way back,
- * so it is shown for confirmation, and stays editable so a near-miss can be
- * fixed by hand instead of re-spoken.
+ * The instruction bar: type or speak an edit ("delete the last sentence") and it is applied to the transcript.
+ * Spoken wording lands in the input rather than being applied: a misheard instruction rewrites the text with no way back,
+ * so the user confirms (and can fix) it first.
  */
 export function VoiceEditBar({
   disabled,
@@ -37,15 +27,9 @@ export function VoiceEditBar({
 }: VoiceEditBarProps): React.JSX.Element {
   const [command, setCommand] = useState('')
 
-  // Mirror recognized speech into the input, adjusting during render rather
-  // than from an effect - the same "reset state when a prop changes" pattern
-  // SettingsScreen uses to track settings.hotkey, and the reason this is not
-  // a setState-in-effect. Keyed off the last value actually synced so that
-  // an unrelated re-render can never overwrite what the user is typing, and
-  // so clearing the command upstream does not wipe a fresh manual edit.
-  // Seeded empty rather than from the prop, so a bar that mounts with a
-  // command already recognized still shows it - seeding from the prop would
-  // mark it as already synced and drop it on the floor.
+  // Mirror recognized speech into the input by adjusting during render (as SettingsScreen does for settings.hotkey), keyed off
+  // the last value synced so a re-render can't overwrite typing and clearing upstream doesn't wipe a manual edit.
+  // Seeded empty, not from the prop: seeding from it would mark a command present at mount as already synced and drop it.
   const [syncedSpoken, setSyncedSpoken] = useState('')
   const spoken = spokenCommand ?? ''
   if (spoken !== syncedSpoken) {
@@ -65,8 +49,7 @@ export function VoiceEditBar({
         type="text"
         placeholder='Voice edit command, e.g. "delete the last sentence"'
         value={command}
-        // Stays typeable while recording, so a half-heard instruction can be
-        // corrected without having to stop first.
+        // Stays typeable while recording so a half-heard instruction can be corrected without stopping.
         disabled={disabled && !recording}
         onChange={(e) => setCommand(e.target.value)}
         onKeyDown={(e) => {
@@ -77,8 +60,7 @@ export function VoiceEditBar({
         <button
           type="button"
           className={`voice-edit-bar__mic${recording ? ' voice-edit-bar__mic--recording' : ''}`}
-          // The mic has to stay live while recording, or there would be no
-          // way to stop; `disabled` only governs the idle state.
+          // Must stay live while recording or there is no way to stop; `disabled` only governs the idle state.
           disabled={disabled && !recording}
           onClick={onToggleRecording}
           aria-pressed={recording ?? false}

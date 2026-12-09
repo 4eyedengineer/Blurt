@@ -1,11 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { AudioChunkPayload, TransformMode } from '@shared/backend'
-import type { DictationDisplayMode, DictationEntry } from '@shared/types'
+import type { DictationDisplayMode, DictationEntry, NewDictationEntry } from '@shared/types'
 import { useSettings } from '../context/SettingsContext'
 import { useAudioCapture } from './useAudioCapture'
 import { computeStats, type SessionStats } from '../lib/format'
 import { copyToClipboard } from '../lib/clipboard'
 import { diffWords, type DiffToken } from '../lib/wordDiff'
+import { errorMessage } from '../lib/errorMessage'
 
 export type DictationPhase =
   | 'idle'
@@ -15,24 +16,14 @@ export type DictationPhase =
   | 'cleaning'
   | 'ready'
   | 'transforming'
-  /**
-   * Capturing a spoken edit instruction ("delete the last sentence") rather
-   * than dictation. Same capture and transcription path as 'recording' - the
-   * difference is only what the resulting text is used for: it becomes the
-   * `command` argument to voiceEdit instead of the transcript being edited.
-   */
+  /** Capturing a spoken edit instruction rather than dictation: same capture path, but the text becomes voiceEdit's `command`. */
   | 'command-recording'
   /** Applying an edit instruction to the transcript - streams like 'transforming'. */
   | 'editing'
 
 /** How long the inline word-diff view stays up after a cleanup pass before settling to the plain cleaned text. */
 const CLEANUP_REVEAL_MS = 2000
-/**
- * Same idea for voice-edit, which is a much smaller/cheaper change - a
- * shorter beat is enough. Still has to outlast the full reveal sequence
- * (fade, then collapse - see DiffReveal.css), or the last of the collapse
- * gets cut off by the unmount and the text snaps the rest of the way.
- */
+/** Shorter for voice-edit, but must outlast the DiffReveal fade-and-collapse (see DiffReveal.css) or the unmount cuts it off. */
 const VOICE_EDIT_REVEAL_MS = 1500
 
 export interface CanRevertParams {
@@ -42,15 +33,8 @@ export interface CanRevertParams {
 }
 
 /**
- * Whether there is a cleaned original worth reverting back to - true only
- * once a dictation has settled ('ready'; there is nothing stable to restore
- * to mid-recording or mid-rewrite), only once cleanup has actually produced
- * a cleaned original (empty before the first dictation finishes), and only
- * once the shown text has actually diverged from it (nothing to revert if no
- * transform or voice edit has run yet). Named distinctly from
- * HistoryScreen's `canRevertToCleaned` (same core idea, minus `phase`, for a
- * saved entry rather than the live session) so the two don't shadow each
- * other in search results.
+ * True once the dictation has settled ('ready'), cleanup produced a cleaned original, and the shown text has diverged from it.
+ * Named apart from HistoryScreen's `canRevertToCleaned` (saved entry, no `phase`) so the two don't shadow each other in search.
  */
 export function computeCanRevert({ phase, displayText, cleanedText }: CanRevertParams): boolean {
   return phase === 'ready' && cleanedText !== '' && displayText !== cleanedText
@@ -62,26 +46,16 @@ export interface CanShowOriginalParams {
 }
 
 /**
- * Whether the "show original" toggle is worth offering at all - there has to
- * be a captured raw transcript, and it has to actually differ from the
- * (edited) displayText, or flipping to "raw" would render the exact same
- * text. Deliberately compares against `displayText` rather than whatever
- * happens to be on screen right now, so the toggle stays offered (and
- * toggleable back off) while `showingRaw` itself is true.
+ * Whether "show original" is worth offering: a raw transcript that differs from `displayText`. Compares against `displayText`,
+ * not what is on screen, so the toggle stays offered (and can be turned back off) while `showingRaw` is true.
  */
 export function canShowOriginal({ rawTranscript, displayText }: CanShowOriginalParams): boolean {
   return rawTranscript !== '' && rawTranscript !== displayText
 }
 
 /**
- * Whether a dictation is actually in flight: audio being captured, or the
- * model still working on what was captured. 'ready' does not count - the
- * transcript is on screen and already saved to history, so nothing is lost by
- * interrupting there.
- *
- * Used to hold back the "Restart now" update button in Settings. This state
- * is genuinely reachable from that screen, not a theoretical worry: the
- * global hotkey starts a dictation from whatever tab happens to be open.
+ * Audio being captured, or the model still working on it. 'ready' doesn't count: the transcript is already saved.
+ * Holds back the Settings "Restart now" button; reachable there because the global hotkey starts a dictation from any tab.
  */
 export function isDictationInProgress(phase: DictationPhase): boolean {
   return phase !== 'idle' && phase !== 'ready'
@@ -103,13 +77,7 @@ export interface UseDictationSession {
   streamPreview: string
   /** Non-null while the brief inline diff-reveal (raw -> cleaned, or pre- -> post-voice-edit) is showing; render this instead of `displayText` when set. */
   reveal: DiffToken[] | null
-  /**
-   * The spoken edit instruction as recognized so far - updates live while
-   * `phase === 'command-recording'` and settles to the final transcript when
-   * recording stops. The edit bar mirrors this into its input, so the user
-   * reads back what was actually heard and can correct it before applying.
-   * Empty when no spoken command has been captured.
-   */
+  /** The spoken edit instruction as recognized so far (live during 'command-recording'); the edit bar mirrors it so the user can correct it before applying. */
   spokenCommand: string
   /** True when displayText has diverged from cleanedText and there's a cleaned original to go back to - see computeCanRevert. */
   canRevert: boolean
@@ -145,21 +113,25 @@ export function useDictationSession(): UseDictationSession {
   const [entryId, setEntryId] = useState<string | null>(null)
   const [copyFlash, setCopyFlash] = useState(false)
   const [sessionError, setSessionError] = useState<string | null>(null)
+  /** The history-write failure last put in `sessionError`, so a later successful write can take back that line alone. */
+  const saveErrorRef = useRef<string | null>(null)
   const [streamPreview, setStreamPreview] = useState('')
   const [reveal, setReveal] = useState<DiffToken[] | null>(null)
   const [spokenCommand, setSpokenCommand] = useState('')
   /** View-only toggle: renders rawTranscript instead of displayText when true. Never persisted - see toggleShowRaw. */
   const [showingRaw, setShowingRaw] = useState(false)
 
+  /** The session this hook owns; cleared the moment a stop begins, which is what makes a second stop a no-op. */
   const sessionIdRef = useRef<string | null>(null)
+  /** Where captured audio goes. Cleared only once capture has stopped, so the last chunk the worklet flushes on stop still reaches the session. */
+  const chunkSessionIdRef = useRef<string | null>(null)
+  /** Bumped by every start and stop. A start holds its value across awaits, so a Stop pressed while the mic opens cancels it instead of leaving a recording nothing can end. */
+  const epochRef = useRef(0)
   const startTimeRef = useRef(0)
   const unsubscribePartialRef = useRef<() => void>(() => {})
   const revealTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
 
-  // Tracked and cleared on re-arm, like revealTimerRef below. Untracked, a
-  // second copy inside the window inherited the first one's timer, so the
-  // "Copied!" confirmation for the newer copy disappeared early - after
-  // whatever was left of the older one rather than a full beat.
+  // Cleared on re-arm so a second copy inside the window gets a full beat, not the first one's remainder.
   const copyFlashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const flashCopy = useCallback(() => {
     setCopyFlash(true)
@@ -198,12 +170,7 @@ export function useDictationSession(): UseDictationSession {
 
   useEffect(() => clearRevealTimer, [clearRevealTimer])
 
-  /**
-   * Runs a cleanup/transform call while streaming its incremental progress
-   * into `streamPreview` (see `onTextStreamProgress` / the generic
-   * 'text-stream-progress' IPC event) - mints a fresh operation id so
-   * concurrent/stale progress events can't cross-talk.
-   */
+  /** Runs a cleanup/transform call, streaming progress into `streamPreview`; a fresh operation id keeps stale events from cross-talking. */
   const withStreamPreview = useCallback(
     async <T>(run: (operationId: string) => Promise<T>): Promise<T> => {
       const operationId = crypto.randomUUID()
@@ -222,12 +189,38 @@ export function useDictationSession(): UseDictationSession {
   )
 
   const handleChunk = useCallback((payload: AudioChunkPayload) => {
-    if (sessionIdRef.current) {
-      window.api.dictation.pushAudio(sessionIdRef.current, payload)
+    if (chunkSessionIdRef.current) {
+      window.api.dictation.pushAudio(chunkSessionIdRef.current, payload)
     }
   }, [])
 
-  const audio = useAudioCapture(handleChunk)
+  // Destructured so callers depend on the stable functions, not the returned object (new every render because `level` is).
+  const { start: startCapture, stop: stopCapture, level: micLevel } = useAudioCapture(handleChunk)
+
+  /** Tears down a session nobody will read. A backend that objects is logged, not dropped. */
+  const discardSession = useCallback((sessionId: string) => {
+    window.api.dictation.endSession(sessionId).catch((err: unknown) => {
+      const reason = errorMessage(err)
+      window.api.log.rendererError(`could not end a discarded dictation session: ${reason}`)
+    })
+  }, [])
+
+  /**
+   * Files an entry (new, or `id` to replace one) and remembers its id. A failed write is shown and logged; the line is
+   * taken back by a later successful write, and only that line, not other session errors.
+   */
+  const saveToHistory = useCallback(async (entry: NewDictationEntry & { id?: string }) => {
+    try {
+      const saved = await window.api.history.save(entry)
+      setEntryId(saved.id)
+      setSessionError((shown) => (shown === saveErrorRef.current ? null : shown))
+    } catch (err) {
+      const reason = errorMessage(err)
+      window.api.log.rendererError(`could not save the dictation to history: ${reason}`)
+      saveErrorRef.current = `Could not save to history: ${reason}`
+      setSessionError(saveErrorRef.current)
+    }
+  }, [])
 
   const startNew = useCallback(() => {
     clearRevealTimer()
@@ -246,27 +239,33 @@ export function useDictationSession(): UseDictationSession {
   }, [clearRevealTimer])
 
   const startRecording = useCallback(async () => {
+    const epoch = ++epochRef.current
     startNew()
     setSessionError(null)
     setPhase('recording')
 
-    // startSession rejects whenever the backend is not actually usable - no
-    // model installed, sidecar failed to start, engine crashed. This used to
-    // be unguarded, and `toggleRecording` calls this as a floating promise,
-    // so the rejection went nowhere: the phase stayed 'recording' and the UI
-    // sat on "Listening…" for ever, with no recording, no error, and no way
-    // out short of restarting the app. Reported from a real session - delete
-    // the model, press record, and the app is wedged.
+    // startSession rejects when the backend is unusable (no model, sidecar down). `toggleRecording` calls this as a floating
+    // promise, so an unguarded rejection left the phase stuck on 'recording'.
     let sessionId: string
     try {
-      sessionId = await window.api.dictation.startSession({ sampleRate: 16000 })
+      sessionId = await window.api.dictation.startSession()
     } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err)
+      const reason = errorMessage(err)
+      window.api.log.rendererError(`could not start a dictation session: ${reason}`)
+      // Stop was pressed meanwhile and has already put the UI back.
+      if (epochRef.current !== epoch) return
       setPhase('idle')
       setSessionError(reason)
       return
     }
+    // Stop was pressed while the backend was starting the session: nothing
+    // else knows it exists.
+    if (epochRef.current !== epoch) {
+      discardSession(sessionId)
+      return
+    }
     sessionIdRef.current = sessionId
+    chunkSessionIdRef.current = sessionId
     startTimeRef.current = Date.now()
 
     const unsubscribePartial = window.api.dictation.onPartialTranscript((sid, text) => {
@@ -281,40 +280,52 @@ export function useDictationSession(): UseDictationSession {
     }
 
     try {
-      await audio.start({ deviceId: settings.inputDeviceId })
+      // 'cancelled' means Stop arrived while the mic was opening; the stop
+      // has already taken the session and put the UI back.
+      if ((await startCapture({ deviceId: settings.inputDeviceId })) === 'cancelled') return
     } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err)
+      const reason = errorMessage(err)
+      if (epochRef.current !== epoch) return
       unsubscribePartialRef.current()
       sessionIdRef.current = null
+      chunkSessionIdRef.current = null
       setPhase('idle')
       setSessionError(`Microphone capture failed: ${reason}`)
-      void window.api.dictation.endSession(sessionId)
+      discardSession(sessionId)
     }
-  }, [audio, settings.inputDeviceId, startNew])
+  }, [startCapture, discardSession, settings.inputDeviceId, startNew])
 
   const stopRecording = useCallback(async () => {
     const sessionId = sessionIdRef.current
-    if (!sessionId) return
+    epochRef.current++
+    if (!sessionId) {
+      // Stop while the session is still being created: the start in flight
+      // sees the epoch change and backs out, so just release the button.
+      setPhase('idle')
+      return
+    }
     sessionIdRef.current = null
 
-    audio.stop()
     const durationMs = Date.now() - startTimeRef.current
-    // 'finalizing': the final re-transcription of the whole buffer is still
-    // streaming in over the same partial-transcript channel (see
-    // LitertBackend.endSession) - keep showing liveText, and don't
-    // unsubscribe until it's actually done.
+    // 'finalizing': the final re-transcription still streams over the partial channel, so keep showing liveText
+    // and don't unsubscribe until endSession resolves.
     setPhase('finalizing')
 
-    // Same failure mode as startSession, one phase later: if the engine dies
-    // mid-dictation this rejects, and unguarded that left the UI stuck on
-    // "Finishing up…" for ever. Whatever was said is already lost at that
-    // point, so the only thing left worth doing is saying so and freeing the
-    // record button.
+    // Stop capture (delivering its last chunk) before ending the session, or the tail of the final word is lost.
+    await stopCapture()
+    chunkSessionIdRef.current = null
+    // A live update that failed while recording is moot once the final pass re-reads the whole recording:
+    // if that fails too, or falls back to a partial transcript, it reports again below.
+    setSessionError(null)
+
+    // Rejects if the engine died mid-dictation or the final transcription failed with nothing to fall back on;
+    // unguarded, the UI stuck on "Finishing up…". Nothing is recoverable, so report it and free the record button.
     let finalRaw: string
     try {
       finalRaw = await window.api.dictation.endSession(sessionId)
     } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err)
+      const reason = errorMessage(err)
+      window.api.log.rendererError(`dictation failed: ${reason}`)
       unsubscribePartialRef.current()
       setPhase('idle')
       setSessionError(reason)
@@ -322,18 +333,8 @@ export function useDictationSession(): UseDictationSession {
     }
     unsubscribePartialRef.current()
 
-    // Nothing was said. Stop here rather than running the rest of the
-    // pipeline over an empty string: the cleanup model, asked to tidy up
-    // nothing, invents a plausible dictation instead of returning nothing
-    // (see isBlank in src/main/backend/litertBackend.ts), and that
-    // invention would then be copied to the clipboard and filed into
-    // history as a real dictation.
-    //
-    // Straight back to 'idle', with no message: the empty transcript panel
-    // already says everything there is to say, and the record button is
-    // live again immediately. Announcing "no speech detected" would be
-    // narrating a non-event back at someone who knows perfectly well they
-    // didn't say anything.
+    // Nothing said: stop before cleanup, which invents a plausible dictation from an empty string (see isBlank in
+    // litertBackend.ts) that would then be copied and filed. Back to 'idle' with no message; the empty panel says it.
     if (!finalRaw.trim()) {
       setPhase('idle')
       return
@@ -343,25 +344,32 @@ export function useDictationSession(): UseDictationSession {
     setLiveText(finalRaw)
     setPhase('cleaning')
 
-    // Same wedge as the two guards above, at the last step that can hit it:
-    // unguarded, an engine that dies between transcription and cleanup left
-    // the UI on "Cleaning up…" for ever with the words already captured.
-    //
-    // The raw transcript is shown as-is rather than passed off as cleaned -
-    // the user's words are the valuable part and they are already in hand,
-    // but text that never went through cleanup must not be presented as if
-    // it had. Not filed into history for the same reason.
+    // Same guard as above: an engine dying before cleanup would leave "Cleaning up…" forever. Show the raw transcript as-is
+    // and leave `cleanedText` empty in history so it never claims a cleanup that didn't happen (see `bestText`).
     let cleaned: string
     try {
       cleaned = await withStreamPreview((operationId) =>
         window.api.dictation.cleanup(finalRaw, operationId)
       )
     } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err)
+      const reason = errorMessage(err)
+      window.api.log.rendererError(
+        `dictation cleanup failed, keeping the raw transcript: ${reason}`
+      )
+      const rawStats = computeStats(finalRaw, durationMs)
       setDisplayText(finalRaw)
-      setStats(computeStats(finalRaw, durationMs))
+      setStats(rawStats)
       setPhase('ready')
       setSessionError(reason)
+      await saveToHistory({
+        rawTranscript: finalRaw,
+        cleanedText: '',
+        displayText: finalRaw,
+        displayMode: 'none',
+        wordCount: rawStats.wordCount,
+        durationMs: rawStats.durationMs,
+        wpm: rawStats.wpm
+      })
       return
     }
     setCleanedText(cleaned)
@@ -371,9 +379,7 @@ export function useDictationSession(): UseDictationSession {
     const sessionStats = computeStats(cleaned, durationMs)
     setStats(sessionStats)
     setPhase('ready')
-    // The visual diff-reveal is purely cosmetic and lingers a couple of
-    // seconds - but the underlying data (displayText above, clipboard/
-    // history below) is already final and must not wait on it.
+    // The diff-reveal is cosmetic and lingers; the data (displayText, clipboard, history) is final and must not wait on it.
     showReveal(diffWords(finalRaw, cleaned), CLEANUP_REVEAL_MS)
 
     if (settings.autoCopyOnCleanup) {
@@ -381,7 +387,7 @@ export function useDictationSession(): UseDictationSession {
       if (ok) flashCopy()
     }
 
-    const saved = await window.api.history.save({
+    await saveToHistory({
       rawTranscript: finalRaw,
       cleanedText: cleaned,
       displayText: cleaned,
@@ -390,8 +396,14 @@ export function useDictationSession(): UseDictationSession {
       durationMs: sessionStats.durationMs,
       wpm: sessionStats.wpm
     })
-    setEntryId(saved.id)
-  }, [audio, flashCopy, settings.autoCopyOnCleanup, showReveal, withStreamPreview])
+  }, [
+    stopCapture,
+    flashCopy,
+    saveToHistory,
+    settings.autoCopyOnCleanup,
+    showReveal,
+    withStreamPreview
+  ])
 
   const toggleRecording = useCallback(() => {
     if (phase === 'recording') {
@@ -402,42 +414,38 @@ export function useDictationSession(): UseDictationSession {
   }, [phase, startRecording, stopRecording])
 
   /**
-   * Captures a spoken edit instruction. Reuses the dictation capture and
-   * transcription path wholesale - same session API, same mic, same model -
-   * because an edit command is just a short dictation whose text happens to
-   * be an instruction rather than content.
-   *
-   * Deliberately does NOT call startNew(): the transcript being edited has
-   * to survive this, so none of the session state is reset. It also cannot
-   * overlap with dictation, since both use `sessionIdRef` and the one
-   * `useAudioCapture` instance - which is fine, as there is nothing to edit
-   * until a dictation has finished.
+   * Captures a spoken edit instruction through the dictation session/capture path.
+   * Deliberately does NOT call startNew(): the transcript being edited must survive. It can't overlap dictation
+   * (shared `sessionIdRef` and capture instance), which is fine since there is nothing to edit until one finishes.
    */
   const startCommandRecording = useCallback(async () => {
+    const epoch = ++epochRef.current
     setSessionError(null)
     setSpokenCommand('')
     setPhase('command-recording')
 
-    // Guarded for the same reason as startRecording - an unusable backend
-    // rejects here, and leaving it unhandled wedges the UI in
-    // 'command-recording' with the mic button stuck showing Stop. Back to
-    // 'ready', not 'idle': the transcript is still on screen and still
-    // editable by typing; only the spoken shortcut failed.
+    // Guarded like startRecording, or an unusable backend wedges the UI in 'command-recording'. Back to 'ready', not 'idle':
+    // the transcript is still on screen and editable by typing.
     let sessionId: string
     try {
-      sessionId = await window.api.dictation.startSession({ sampleRate: 16000 })
+      sessionId = await window.api.dictation.startSession()
     } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err)
+      const reason = errorMessage(err)
+      window.api.log.rendererError(`could not start a dictation session: ${reason}`)
+      if (epochRef.current !== epoch) return
       setPhase('ready')
       setSessionError(reason)
       return
     }
+    // See startRecording - Stop pressed while the session was being created.
+    if (epochRef.current !== epoch) {
+      discardSession(sessionId)
+      return
+    }
     sessionIdRef.current = sessionId
+    chunkSessionIdRef.current = sessionId
 
-    // Stream the partial transcript straight into `spokenCommand` so the
-    // edit bar fills in as the user speaks - the same live feedback the
-    // transcript panel gives during dictation, and the user's only
-    // confirmation the mic is actually hearing the instruction.
+    // Partials go straight into `spokenCommand` so the edit bar fills in live - the user's only sign the mic hears the instruction.
     const unsubscribePartial = window.api.dictation.onPartialTranscript((sid, text) => {
       if (sid === sessionId) setSpokenCommand(text)
     })
@@ -450,32 +458,39 @@ export function useDictationSession(): UseDictationSession {
     }
 
     try {
-      await audio.start({ deviceId: settings.inputDeviceId })
+      if ((await startCapture({ deviceId: settings.inputDeviceId })) === 'cancelled') return
     } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err)
+      const reason = errorMessage(err)
+      if (epochRef.current !== epoch) return
       unsubscribePartialRef.current()
       sessionIdRef.current = null
-      // Back to 'ready', not 'idle' - the transcript is still on screen and
-      // still editable by typing; only the spoken shortcut failed.
+      chunkSessionIdRef.current = null
       setPhase('ready')
       setSessionError(`Microphone capture failed: ${reason}`)
-      void window.api.dictation.endSession(sessionId)
+      discardSession(sessionId)
     }
-  }, [audio, settings.inputDeviceId])
+  }, [startCapture, discardSession, settings.inputDeviceId])
 
   const stopCommandRecording = useCallback(async () => {
     const sessionId = sessionIdRef.current
-    if (!sessionId) return
+    epochRef.current++
+    if (!sessionId) {
+      // See stopRecording: still creating the session. The transcript being edited is untouched.
+      setPhase('ready')
+      return
+    }
     sessionIdRef.current = null
 
-    audio.stop()
     setPhase('finalizing')
+    await stopCapture()
+    chunkSessionIdRef.current = null
 
     let finalCommand: string
     try {
       finalCommand = await window.api.dictation.endSession(sessionId)
     } catch (err) {
-      const reason = err instanceof Error ? err.message : String(err)
+      const reason = errorMessage(err)
+      window.api.log.rendererError(`spoken edit command failed: ${reason}`)
       unsubscribePartialRef.current()
       setPhase('ready')
       setSessionError(reason)
@@ -484,12 +499,10 @@ export function useDictationSession(): UseDictationSession {
     unsubscribePartialRef.current()
     setPhase('ready')
 
-    // The command is handed to the edit bar rather than applied here. A
-    // misheard instruction rewrites the user's text with no way back, so
-    // the recognized wording is shown for confirmation first - and stays
-    // editable, so a near-miss can be corrected instead of re-spoken.
+    // Handed to the edit bar, not applied: a misheard instruction rewrites the text with no way back, so the user confirms
+    // (and can correct) the wording first.
     setSpokenCommand(finalCommand.trim())
-  }, [audio])
+  }, [stopCapture])
 
   const toggleCommandRecording = useCallback(() => {
     if (phase === 'command-recording') {
@@ -503,7 +516,8 @@ export function useDictationSession(): UseDictationSession {
     async (patch: Partial<Pick<DictationEntry, 'displayText' | 'displayMode'>>) => {
       if (!entryId) return
       const s = stats ?? emptyStats()
-      const saved = await window.api.history.save({
+      // Through saveToHistory so a failed write is logged and shown, not an unhandled rejection with edited text on screen and old in history.
+      await saveToHistory({
         id: entryId,
         rawTranscript,
         cleanedText,
@@ -513,9 +527,8 @@ export function useDictationSession(): UseDictationSession {
         durationMs: s.durationMs,
         wpm: s.wpm
       })
-      setEntryId(saved.id)
     },
-    [entryId, rawTranscript, cleanedText, displayText, displayMode, stats]
+    [entryId, rawTranscript, cleanedText, displayText, displayMode, stats, saveToHistory]
   )
 
   const applyTransform = useCallback(
@@ -523,10 +536,7 @@ export function useDictationSession(): UseDictationSession {
       const source = cleanedText || displayText
       if (!source) return
       setPhase('transforming')
-      // Guarded like every other model call - unguarded this left the UI on
-      // "Transforming…" with the transcript still on screen but every
-      // control disabled. Back to 'ready' with the text untouched: a
-      // transform that failed changed nothing.
+      // Guarded like every model call, or the UI stays on "Transforming…" with every control disabled. A failed transform changed nothing.
       let transformed: string
       try {
         transformed = await withStreamPreview((operationId) =>
@@ -534,14 +544,12 @@ export function useDictationSession(): UseDictationSession {
         )
       } catch (err) {
         setPhase('ready')
-        setSessionError(err instanceof Error ? err.message : String(err))
+        setSessionError(errorMessage(err))
         return
       }
       setDisplayText(transformed)
       setDisplayMode(mode)
-      // A transform replaces displayText - if the panel was pinned on the
-      // raw view, leaving showingRaw on would silently hide the very change
-      // this just made behind the old, unrelated raw transcript.
+      // Leaving showingRaw on would hide this change behind the old raw transcript.
       setShowingRaw(false)
       setPhase('ready')
       await persistCurrent({ displayText: transformed, displayMode: mode })
@@ -553,15 +561,10 @@ export function useDictationSession(): UseDictationSession {
     async (command: string) => {
       if (!displayText || !command.trim()) return
       const before = displayText
-      // Streamed and phase-tracked for the same reason applyTransform is:
-      // this is a full model rewrite of the transcript and can take seconds.
-      // It used to run with neither, so the UI sat on 'ready' with the edit
-      // bar still live - no progress, and nothing stopping a second edit
-      // being fired at text the first one was still rewriting.
+      // Phase-tracked and streamed like applyTransform: a full rewrite takes seconds, and 'editing' stops a second edit
+      // being fired at text the first is still rewriting.
       setPhase('editing')
-      // See applyTransform - same guard, same reasoning. The spoken command
-      // is deliberately left in place so a failed edit can be retried
-      // without saying it again.
+      // Guarded like applyTransform. The spoken command stays so a failed edit can be retried without re-speaking.
       let edited: string
       try {
         edited = await withStreamPreview((operationId) =>
@@ -569,13 +572,11 @@ export function useDictationSession(): UseDictationSession {
         )
       } catch (err) {
         setPhase('ready')
-        setSessionError(err instanceof Error ? err.message : String(err))
+        setSessionError(errorMessage(err))
         return
       }
       setDisplayText(edited)
-      // See the same setShowingRaw(false) in applyTransform - a voice edit
-      // replaces displayText too, and the reveal below is a diff of that
-      // change, not of the raw transcript.
+      // As in applyTransform; the reveal below diffs this edit, not the raw transcript.
       setShowingRaw(false)
       setPhase('ready')
       setSpokenCommand('')
@@ -585,13 +586,7 @@ export function useDictationSession(): UseDictationSession {
     [displayText, persistCurrent, showReveal, withStreamPreview]
   )
 
-  /**
-   * Restores displayText to cleanedText, undoing whatever transform(s) or
-   * voice edit(s) ran since cleanup. cleanedText is already held in state
-   * (and already saved to history alongside every displayText change), so
-   * this is a local state restore only - unlike every other way displayText
-   * changes, it never calls the model or the backend.
-   */
+  /** Restores displayText to cleanedText. Local only: cleanedText is already in state and history, so no model or backend call. */
   const revertToCleaned = useCallback(async () => {
     if (!computeCanRevert({ phase, displayText, cleanedText })) return
     const before = displayText
@@ -603,11 +598,7 @@ export function useDictationSession(): UseDictationSession {
     await persistCurrent({ displayText: cleanedText, displayMode: 'none' })
   }, [phase, displayText, cleanedText, showReveal, persistCurrent])
 
-  /**
-   * Flips the transcript panel between displayText and rawTranscript. Purely
-   * a view toggle - no state beyond `showingRaw` itself changes, so this can
-   * never reach the model or the backend.
-   */
+  /** Flips the transcript panel between displayText and rawTranscript. View-only; nothing but `showingRaw` changes. */
   const toggleShowRaw = useCallback(() => {
     setShowingRaw((prev) => !prev)
   }, [])
@@ -622,7 +613,16 @@ export function useDictationSession(): UseDictationSession {
   const loadFromHistory = useCallback(
     (entry: DictationEntry) => {
       clearRevealTimer()
+      // Opening an entry mid-dictation abandons it; only forgetting the session left the mic open and the backend session undisposed.
+      const abandoned = sessionIdRef.current
+      epochRef.current++
       sessionIdRef.current = null
+      chunkSessionIdRef.current = null
+      if (abandoned) {
+        unsubscribePartialRef.current()
+        void stopCapture()
+        discardSession(abandoned)
+      }
       setPhase('ready')
       setLiveText('')
       setStreamPreview('')
@@ -635,12 +635,16 @@ export function useDictationSession(): UseDictationSession {
       setDisplayMode(entry.displayMode)
       setStats({ wordCount: entry.wordCount, durationMs: entry.durationMs, wpm: entry.wpm })
     },
-    [clearRevealTimer]
+    [clearRevealTimer, stopCapture, discardSession]
   )
 
-  // Global hotkey toggles recording from anywhere (main process brings the
-  // window to front before sending this event).
-  useEffect(() => window.api.hotkey.onToggleRecording(() => toggleRecording()), [toggleRecording])
+  // Global hotkey toggles recording from anywhere. Subscribed once via a ref: `toggleRecording` changes with the phase,
+  // and re-subscribing on each change opened a gap where a press was lost.
+  const toggleRecordingRef = useRef(toggleRecording)
+  useEffect(() => {
+    toggleRecordingRef.current = toggleRecording
+  }, [toggleRecording])
+  useEffect(() => window.api.hotkey.onToggleRecording(() => toggleRecordingRef.current()), [])
 
   const canRevert = computeCanRevert({ phase, displayText, cleanedText })
 
@@ -654,7 +658,7 @@ export function useDictationSession(): UseDictationSession {
     stats,
     copyFlash,
     sessionError,
-    micLevel: audio.level,
+    micLevel,
     streamPreview,
     reveal,
     spokenCommand,

@@ -8,13 +8,16 @@ import {
 } from './firstRunSetup'
 
 describe('isPythonVersionOk', () => {
-  it('accepts 3.10 and newer', () => {
-    expect(isPythonVersionOk('3.10')).toBe(true)
+  it('accepts 3.11 and newer', () => {
+    expect(isPythonVersionOk('3.11')).toBe(true)
     expect(isPythonVersionOk('3.12')).toBe(true)
     expect(isPythonVersionOk('3.13')).toBe(true)
   })
 
-  it('rejects anything older than 3.10', () => {
+  // onnxruntime / onnxruntime-directml 1.24.4 (see runtimePipSpecs) require
+  // Python >= 3.11; a 3.10 that passed the probe would fail later in pip.
+  it('rejects anything older than 3.11', () => {
+    expect(isPythonVersionOk('3.10')).toBe(false)
     expect(isPythonVersionOk('3.9')).toBe(false)
     expect(isPythonVersionOk('3.8')).toBe(false)
     expect(isPythonVersionOk('2.7')).toBe(false)
@@ -102,7 +105,7 @@ describe('probePython', () => {
 describe('noPythonFoundMessage', () => {
   it('keeps the win32 copy byte-identical to the original, pre-extraction message', () => {
     expect(noPythonFoundMessage('win32')).toBe(
-      'No Python 3.10+ installation was found. Install Python 3.10+ from python.org (check "Add python.exe to PATH"), then relaunch Blurt.'
+      'No Python 3.11+ installation was found. Install Python 3.11+ from python.org (check "Add python.exe to PATH"), then relaunch Blurt.'
     )
   })
 

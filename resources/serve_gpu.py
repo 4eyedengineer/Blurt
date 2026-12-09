@@ -1,198 +1,26 @@
 #!/usr/bin/env python
-"""Runs `litert-lm serve`, forcing the main LLM engine onto the GPU
-(WebGPU/Dawn -> Direct3D 12 on Windows) backend.
+"""Runs `litert-lm serve` with the main LLM engine forced onto the GPU (drop-in for `serve`).
 
-## Why this exists
+`serve` has no `--backend` flag and the Gemma `.litertlm` metadata says `cpu`, so this patches
+`model.parse_backend` to ask for "gpu" for the main model only (the audio/vision adapters are
+CPU-only) and falls back to CPU if GPU engine creation fails. LITERT_LM_SERVE_BACKEND=cpu turns
+the forcing off. Benchmark numbers are in WINDOWS.md.
 
-The pip `litert-lm` CLI's `serve` command has no `--backend` flag at all
-(confirmed via `litert-lm serve --help` on 0.14.0) - the HTTP server always
-resolves the engine's backend from the model file's own
-`backend_constraint` metadata. For the `litert-community/gemma-4-*`
-`.litertlm` files, every section in that metadata (including the optional
-audio/vision adapters) reports `backend_constraint: cpu`, so `serve` always
-loads the engine on CPU with no way to override it from the CLI.
+The parent (sidecar.ts) parses two stdout markers:
+  BLURT_PORT=<n>                    once bound, before the engine loads; the app passes `--port 0`,
+                                    so this is the only way it learns the port.
+  BLURT_EFFECTIVE_BACKEND=gpu|cpu   once, when the engine exists: what is really running after any
+                                    fallback, not the requested accelerator.
 
-Empirically (see `litert-lm benchmark --backend gpu` against the same model
-file, and this script's own end-to-end test against a real `litert-lm
-serve` process) the *main* prefill/decode graph runs fine on GPU despite
-that constraint - `backend_constraint` on this model only actually matters
-for the optional audio/vision adapters, which are genuinely CPU-only.
-Measured on a discrete NVIDIA GPU with 6 GB of VRAM against the Gemma-4 E2B
-`.litertlm`, warm (disk-cached compiled shaders):
+Eager engine creation: with BLURT_EAGER_MODEL_ID=<alias> the engine is built inside
+`LiteRTLMServer.__init__`, before `serve_forever`. The socket already listens, so readiness polls
+wait instead of failing and "ready" never precedes the backend report. Unset, it is lazy.
 
-    Backend   Prefill tok/s   Decode tok/s   Init time
-    CPU       ~327            ~16            ~8s
-    GPU       ~85             ~54            ~8s (~15s cold, before the
-                                                    shader cache is warm)
+Parent watchdog: if BLURT_PARENT_PID is set, a daemon thread waits for that process to exit, then
+`os._exit(0)`, so a crashed Electron leaves no orphan holding VRAM. Disabled when unset.
 
-Decode throughput (what dominates perceived latency for anything longer
-than a couple words) is ~3.4x faster on GPU. Prefill is slower on GPU in
-this configuration, but prefill is already fast in absolute terms, so this
-is a clear net win for the dictation/chat workload this app cares about.
-
-## The hook point
-
-`litert_lm_cli.commands.serve_util.get_or_initialize_server_engine` (the
-function that lazily builds the `litert_lm.Engine` on the first HTTP
-request) resolves the *main* backend via:
-
-    backend = model.parse_backend(None, model_obj=m)
-
-and the vision/audio backends via the same function but with an explicit
-`label=` kwarg:
-
-    vision_backend = model.parse_backend(None, model_obj=m, ..., label="vision")
-    audio_backend  = model.parse_backend(None, model_obj=m, ..., label="audio")
-
-`parse_backend(backend=None, ...)` falls back to the model's
-`backend_constraint` metadata. So: monkeypatching `model.parse_backend` to
-force `backend="gpu"` only when called with `backend is None and label is
-None` targets exactly the main-model resolution, leaving vision/audio
-backend selection (and therefore their real CPU constraint) untouched.
-
-## Fallback
-
-If GPU engine creation actually fails (no compatible adapter - e.g. no
-Vulkan ICD on a Linux/WSL box with no `VK_ICD_FILENAMES`, or a GPU too old
-for the required WebGPU features - confirmed by reproducing this exact
-error in WSL2, which has no Vulkan adapter at all: `litert_lm.Engine.close`
-raising `RuntimeError` and the native log showing "Failed to initialize
-WebGPU environment: INTERNAL: No adapters found"), the *first* request that
-triggers engine creation fails; every later request that resolves to the
-same (model_id, backend) tuple would keep failing the same way since
-`serve_util` caches the engine keyed on that tuple. This wrapper catches
-that first failure, logs a clear marker line to stderr, and flips its own
-forced-backend state to "cpu" before retrying the same request-triggered
-engine creation - so a machine without a working GPU falls back to CPU
-automatically, at the cost of one failed+retried first request, without
-requiring the Electron sidecar manager to know anything about backends at
-all.
-
-## Effective-backend reporting (don't trust the requested accelerator alone)
-
-Because GPU init can fail and silently fall back to CPU (see "Fallback"
-above), anything upstream (the Electron app's Sidecar/BackendController,
-see sidecar.ts) that wants to show the user which backend is *actually*
-running must not just echo back the requested `accelerator` setting - it
-has to observe the truth from here. So as soon as an engine is actually
-created (or reused) - success or post-fallback - this script prints an
-unambiguous, machine-readable line to stdout:
-
-    BLURT_EFFECTIVE_BACKEND=gpu
-    BLURT_EFFECTIVE_BACKEND=cpu
-
-`sidecar.ts` parses this off the child process's stdout and surfaces it as
-`BackendStatus.effectiveAccelerator`, all the way to the Settings screen -
-see that file and `backendController.ts` for the plumbing.
-
-## Eager engine creation (so the report - and fallback - happen before the
-## sidecar looks "ready")
-
-`get_or_initialize_server_engine` (see "The hook point" above) only runs
-lazily, on the first HTTP request that needs it - normally that would mean
-the effective-backend report (and any GPU->CPU fallback) wouldn't happen
-until well after the Electron app already thinks the sidecar is "ready"
-(its readiness check is just `GET /v1/models`, which doesn't touch the
-engine at all). To avoid ever showing "GPU" while the engine actually
-ended up on CPU, this script forces engine creation to happen synchronously
-during `LiteRTLMServer.__init__` (monkeypatched below) instead - which runs
-*before* `run_server` ever reaches `server.serve_forever()`. Since the
-underlying `TCPServer.__init__` already binds and listens on the socket
-before returning (it just doesn't `accept()` connections yet), a client
-polling for readiness during this window sees connection attempts time out
-rather than an error - so it naturally keeps waiting until eager init (and
-the effective-backend report) has finished, without any changes needed on
-the Electron side's readiness polling.
-
-This needs to know which model to load ahead of any real request - set
-`BLURT_EAGER_MODEL_ID` to the exact alias the model was `litert-lm
-import`-ed as (see `ModelCatalogEntry.alias` in shared/models.ts; the
-Electron app always sets this for a managed GPU sidecar - see
-`backendController.ts`). If unset (e.g. running this script by hand),
-eager creation is skipped and engine creation falls back to the normal
-lazy, first-request path - the effective-backend report still happens
-there, just later.
-
-## Usage
-
-Drop-in replacement for `litert-lm serve` in a managed sidecar command
-template - same CLI surface (`serve --host ... --port ... --verbose ...`),
-via the venv's `python.exe` instead of the `litert-lm.exe` launcher (since
-we need to monkeypatch first, and `litert-lm.exe` doesn't give us a code
-hook to do that from outside):
-
-    python /path/to/serve_gpu.py serve --host 127.0.0.1 --port {port}
-
-Set LITERT_LM_SERVE_BACKEND=cpu to disable the GPU-forcing behavior
-entirely (falls back to this script being a transparent passthrough to the
-normal `serve` command) - useful for A/B-testing GPU vs CPU without editing
-the managed command template.
-
-Set BLURT_EAGER_MODEL_ID=<alias> to have engine creation (and therefore
-the BLURT_EFFECTIVE_BACKEND report) happen eagerly at startup instead of
-lazily on the first request - see "Eager engine creation" above.
-
-## Speech recognition (POST /blurt/transcribe)
-
-Transcription does not go through the LLM at all any more - a dedicated
-recogniser handles it on the GPU, and Gemma keeps only the language work
-(cleanup, transforms, voice edit). See `asr.py`, which lives beside
-this file and is imported by name (both are copied into
-`process.resourcesPath` by electron-builder's `extraResources`, and Python
-puts a script's own directory on `sys.path`, so a plain `import asr` finds
-it in both a dev run and a packaged install).
-
-That recogniser is mounted on THIS server rather than run as a second
-sidecar process, by wrapping `OpenAIHandler.do_POST` - see
-`_install_asr_route`. Two models, one process: they share the parent
-watchdog below, the pid-file hygiene in `portGuard.ts`, the readiness
-probe, one port, and one lifecycle. A second process would have duplicated
-every one of those and given the Electron side two things to keep in
-agreement about whether dictation works.
-
-Set `BLURT_ASR_MODEL_DIR` to the directory holding the recogniser's
-downloaded files. One model serves both the live transcript and the final
-pass: it is fast enough (~330ms) that splitting the two, which an earlier
-CPU-only recogniser needed, buys nothing.
-
-With that unset or missing, the route answers 503 with a message rather than
-the process refusing to start - the LLM half still works, and the failure
-lands on the request that needs it.
-
-## Parent watchdog (crash-safe cleanup)
-
-A clean Electron quit already kills this process (see `sidecar.ts`'s
-`Sidecar.stop()`/`will-quit` wiring) - but a *hard* crash or kill of the
-Electron main process (Task Manager, `taskkill /f`, a power loss) leaves
-this process (and the GPU engine/VRAM it holds) running as an orphan until
-the *next* launch's pid-file hygiene notices and kills it (see
-`portGuard.ts`). That's cleanup on next launch, not cleanup at crash time -
-this watchdog closes that gap.
-
-If `BLURT_PARENT_PID` is set in the environment (the Electron main
-process's own `process.pid` - see `sidecar.ts`'s `spawnManaged`), a daemon
-thread started at import time blocks until that pid exits, then logs one
-line to stderr and calls `os._exit(0)` - immediate process death, which is
-what actually releases the GPU engine/VRAM (there's no graceful
-engine.close() call here on purpose: the parent is already gone, there's
-nothing left to report status to, and process teardown reclaims the
-GPU/CPU memory regardless - verified empirically with nvidia-smi
-before/after killing a test parent, see WINDOWS.md's crash-cleanup note).
-
-Two platform-specific waits, chosen so neither one polls needlessly:
-  - **Windows**: `ctypes`-called `kernel32.OpenProcess(SYNCHRONIZE, ...)` +
-    `WaitForSingleObject(handle, INFINITE)` - a real blocking wait the OS
-    wakes the instant the parent process exits, no polling at all.
-  - **POSIX** (Linux/WSL/macOS): no equivalent zero-cost blocking primitive
-    for an unrelated (non-child) pid from pure-stdlib Python, so this polls
-    `os.kill(pid, 0)` (signal 0 - existence check only, sends nothing) every
-    2 seconds - cheap enough that "at crash time" effectively still means
-    "within ~2s", not truly instant.
-
-If `BLURT_PARENT_PID` is unset (e.g. running this script by hand for
-local testing), the watchdog logs that it's disabled and does nothing else
-- this script must remain usable standalone, e.g. from the "re-verify GPU"
-commands in WINDOWS.md, without requiring a fake parent pid.
+Speech route: POST /blurt/transcribe (see asr.py) shares this server's port, watchdog and
+lifecycle. BLURT_ASR_MODEL_DIR holds the recogniser files; unset or missing, the route answers 503.
 """
 
 from __future__ import annotations
@@ -206,12 +34,10 @@ from litert_lm_cli import model as _model
 _DEFAULT_TARGET_MODEL_TYPES = _model._DEFAULT_TARGET_MODEL_TYPES  # pylint: disable=protected-access
 _orig_parse_backend = _model.parse_backend
 
-# Mutable so the fallback below can flip it after a failed GPU engine
-# creation, without needing to re-import/re-patch anything.
+# Mutable so the CPU fallback can flip the backend after a failed GPU engine creation.
 _state = {
     "backend": os.environ.get("LITERT_LM_SERVE_BACKEND", "gpu").strip().lower() or "gpu",
-    # Whether the BLURT_EFFECTIVE_BACKEND marker has already been printed
-    # - see `_report_effective_backend`.
+    # Whether the BLURT_EFFECTIVE_BACKEND marker has been printed.
     "reported": False,
 }
 
@@ -224,13 +50,7 @@ def _forced_backend_parse_backend(
     target_model_types=_DEFAULT_TARGET_MODEL_TYPES,
     label=None,
 ):
-  """Forces the main-model backend resolution; leaves vision/audio alone.
-
-  Only intercepts the exact call shape `serve_util.get_or_initialize_server_engine`
-  uses for the main model (`backend=None`, no `label`). Any explicit
-  `backend` (e.g. a future CLI flag) or any labeled call (vision/audio) is
-  passed straight through unchanged.
-  """
+  """Forces the main-model backend; vision/audio (labeled) and explicit-backend calls pass through."""
   if backend is None and label is None and _state["backend"] != "cpu":
     backend = _state["backend"]
   return _orig_parse_backend(
@@ -244,26 +64,17 @@ def _forced_backend_parse_backend(
 
 _model.parse_backend = _forced_backend_parse_backend
 
-# serve_util imports `model` as `from litert_lm_cli import model` and always
-# calls `model.parse_backend(...)` (attribute access at call time), so
-# patching the module-level name above is enough - no need to also patch
-# serve_util's own namespace.
+# serve_util calls `model.parse_backend` at call time, so patching the name above is enough.
 from litert_lm_cli.commands import serve_util  # noqa: E402  pylint: disable=wrong-import-position
 
 _orig_get_or_initialize_server_engine = serve_util.get_or_initialize_server_engine
 
 
 def _report_effective_backend() -> None:
-  """Prints the BLURT_EFFECTIVE_BACKEND marker line - see this module's
-  "Effective-backend reporting" doc comment. Reflects `_state["backend"]`,
-  which is only ever "gpu" if that's genuinely what the just-created (or
-  reused) engine is running on - the fallback below always flips it to
-  "cpu" *before* this is called, if that's what actually happened.
+  """Prints the BLURT_EFFECTIVE_BACKEND marker, at most once per process.
 
-  Printed at most once per process. The engine is created once and cached
-  for this process's lifetime, so every later call would just repeat the
-  same answer - and it's called on the *reuse* path too, which meant one
-  marker line per HTTP request flooding the parent's log.
+  The fallback flips `_state["backend"]` to "cpu" before this runs, so it reports the truth. Once
+  only: this is also called on the engine-reuse path, which flooded the parent's log per request.
   """
   if _state["reported"]:
     return
@@ -273,6 +84,7 @@ def _report_effective_backend() -> None:
 
 
 def _get_or_initialize_server_engine_with_fallback(server, *, model_id):
+  # serve_util caches the engine per (model, backend), so a failed GPU attempt is retried on CPU.
   try:
     engine = _orig_get_or_initialize_server_engine(server, model_id=model_id)
   except RuntimeError as err:
@@ -293,19 +105,20 @@ def _get_or_initialize_server_engine_with_fallback(server, *, model_id):
 serve_util.get_or_initialize_server_engine = _get_or_initialize_server_engine_with_fallback
 
 _EAGER_MODEL_ID_ENV = "BLURT_EAGER_MODEL_ID"
+_PORT_MARKER = "BLURT_PORT"
 _orig_server_init = serve_util.LiteRTLMServer.__init__
 
 
 def _server_init_with_eager_engine(self, *args, **kwargs):
-  """Wraps `LiteRTLMServer.__init__` to create the main-model engine
-  synchronously, before this constructor (and therefore `run_server`'s
-  `with LiteRTLMServer(...) as server:` block) returns - see "Eager engine
-  creation" above for why. Best-effort: if `BLURT_EAGER_MODEL_ID` isn't
-  set, or engine creation fails for any reason, logs to stderr and leaves
-  engine creation to the normal lazy first-request path rather than
-  crashing the server.
+  """Wraps `LiteRTLMServer.__init__` to create the engine eagerly (see module docstring).
+
+  Best-effort: with no `BLURT_EAGER_MODEL_ID`, or on any failure, logs and leaves creation to
+  the lazy first-request path.
   """
   _orig_server_init(self, *args, **kwargs)
+  # Bound by now, so with `--port 0` this is the real port; said before the slow engine load.
+  sys.stdout.write(f"{_PORT_MARKER}={self.server_address[1]}\n")
+  sys.stdout.flush()
   model_id = os.environ.get(_EAGER_MODEL_ID_ENV, "").strip()
   if not model_id:
     return
@@ -328,17 +141,9 @@ _ASR_PATH = "/blurt/transcribe"
 def _handle_transcribe(handler) -> None:
   """Serves POST /blurt/transcribe: {"wav": "<base64>"} -> {"text": "..."}.
 
-  Mounted on the LLM's own server rather than run as a second sidecar. The
-  recogniser and the language model are two models but one process, so they
-  share this file's parent watchdog, the pid-file hygiene in portGuard.ts,
-  the readiness probe, one port and one lifecycle. A second sidecar would
-  have duplicated every one of those, and given the Electron side two
-  processes to keep in agreement about whether dictation works.
-
-  Errors are returned as JSON with a non-2xx status rather than raised: this
-  runs on the server's request thread, and an exception here would surface
-  to the app as a dropped connection, which reads as "the engine died"
-  rather than "transcription failed".
+  The server is single-threaded, so this runs one request at a time. Errors are returned as
+  JSON with a non-2xx status, not raised: an exception would drop the connection, which reads as
+  "the engine died" rather than "transcription failed".
   """
   import base64  # pylint: disable=import-outside-toplevel
   import json  # pylint: disable=import-outside-toplevel
@@ -368,6 +173,7 @@ def _handle_transcribe(handler) -> None:
     return
 
   try:
+    # Imported by name: asr.py sits beside this script, whose directory is on sys.path.
     import asr  # pylint: disable=import-outside-toplevel
 
     text = asr.transcribe_wav(model_dir, wav_bytes)
@@ -383,10 +189,8 @@ def _handle_transcribe(handler) -> None:
 def _install_asr_route() -> None:
   """Adds `_ASR_PATH` to OpenAIHandler's POST routing.
 
-  `do_POST` builds its router dict fresh per request and 404s anything not
-  in it, so there is no table to register into - the method itself is
-  wrapped, and anything that is not our path is handed to the original
-  untouched.
+  `do_POST` builds its router per request and 404s unknown paths, so there is no table to
+  register into: wrap the method and hand every other path to the original.
   """
   from litert_lm_cli.commands import openai_handler  # pylint: disable=import-outside-toplevel
 
@@ -408,9 +212,7 @@ _PARENT_PID_ENV = "BLURT_PARENT_PID"
 
 
 def _wait_for_parent_exit_windows(pid: int) -> None:
-  """Blocks until Windows process `pid` exits - a real OS wait, not a poll.
-  See this module's "Parent watchdog" doc comment.
-  """
+  """Blocks until Windows process `pid` exits (a real OS wait, not a poll)."""
   import ctypes  # pylint: disable=import-outside-toplevel
 
   SYNCHRONIZE = 0x00100000
@@ -418,9 +220,7 @@ def _wait_for_parent_exit_windows(pid: int) -> None:
   kernel32 = ctypes.windll.kernel32  # pylint: disable=no-member
   handle = kernel32.OpenProcess(SYNCHRONIZE, False, pid)
   if not handle:
-    # OpenProcess fails if the pid is already gone (or, less likely here,
-    # inaccessible) - either way there is nothing left to wait on, so
-    # return immediately rather than blocking forever on a null handle.
+    # The pid is already gone (or inaccessible): nothing to wait on.
     return
   try:
     kernel32.WaitForSingleObject(handle, INFINITE)
@@ -429,10 +229,7 @@ def _wait_for_parent_exit_windows(pid: int) -> None:
 
 
 def _wait_for_parent_exit_posix(pid: int) -> None:
-  """Polls every 2s until POSIX process `pid` no longer exists. See this
-  module's "Parent watchdog" doc comment for why POSIX has to poll while
-  Windows doesn't.
-  """
+  """Polls every 2s until POSIX process `pid` no longer exists (no blocking wait exists for a non-child)."""
   import time  # pylint: disable=import-outside-toplevel
 
   while True:
@@ -450,14 +247,12 @@ def _run_parent_watchdog(pid: int) -> None:
     _wait_for_parent_exit_posix(pid)
   sys.stderr.write(f"[serve_gpu] parent {pid} gone - shutting down\n")
   sys.stderr.flush()
+  # Immediate exit, no engine.close(): process teardown is what releases the GPU memory.
   os._exit(0)  # pylint: disable=protected-access
 
 
 def _start_parent_watchdog() -> None:
-  """Starts the parent watchdog daemon thread - see this module's "Parent
-  watchdog" doc comment. No-op (logged) if `BLURT_PARENT_PID` isn't set
-  or isn't a valid integer, so this script stays usable standalone.
-  """
+  """Starts the watchdog thread. Logged no-op if `BLURT_PARENT_PID` is unset or invalid, so manual runs work."""
   raw = os.environ.get(_PARENT_PID_ENV, "").strip()
   if not raw:
     sys.stderr.write(

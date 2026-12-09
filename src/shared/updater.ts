@@ -1,13 +1,6 @@
 /**
- * Self-update types, plus the one pure decision behind them, shared between
- * the main process (src/main/updater.ts) and the Settings screen.
- *
- * Blurt updates from its own GitHub Releases: electron-builder attaches a
- * `latest.yml` next to each installer at publish time, and electron-updater
- * fetches that file to learn whether a newer version exists and to verify the
- * download's sha512 before running it. Nothing about this reaches a server
- * Blurt controls, and it is the only network call the app makes that is not a
- * model download.
+ * Self-update types and pure decisions, shared by main (updater.ts) and Settings. Updates come
+ * from the app's GitHub Releases (`latest.yml` plus a sha512 check), not a server Blurt controls.
  */
 
 export type UpdateState =
@@ -28,10 +21,8 @@ export interface UpdateStatus {
   /** 0-100 while downloading. */
   percent?: number
   /**
-   * One sentence fit to put on screen: why this build cannot self-update
-   * ('unsupported'), or what went wrong ('error'). The underlying error text
-   * goes to main.log rather than here, the same split `BackendStatus` makes
-   * between `message` and `detail`.
+   * One sentence for the screen: why this build can't self-update, or what went wrong. The
+   * underlying error goes to main.log (the `BackendStatus` message/detail split).
    */
   detail?: string
 }
@@ -45,25 +36,9 @@ export interface UpdateSupportParams {
 export type UpdateSupport = { supported: true } | { supported: false; reason: string }
 
 /**
- * Whether this build can update itself, and if not, the sentence explaining
- * why. Kept pure and exported (same reasoning as `canStartGlobalHook` in
- * pushToTalkController.ts) so the platform branch is testable without an
- * Electron runtime or a real Mac.
- *
- * Three ways to be unsupported, and they are checked in this order because
- * the first is true regardless of platform:
- *
- *  - Not packaged. electron-updater itself declines here ("Skip
- *    checkForUpdates because application is not packed"), so a dev build
- *    would otherwise sit on 'checking' forever with no explanation.
- *  - macOS. Updates there go through Squirrel.Mac, which refuses to replace
- *    an app that is not code-signed, and Blurt's mac build has no
- *    certificate (see electron-builder.yml's `CSC_IDENTITY_AUTO_DISCOVERY`
- *    note). Reporting this plainly is better than letting a Mac user watch a
- *    download succeed and then silently do nothing.
- *  - Anything else. Linux is a from-source dev target for this project, not
- *    a distributed one - there is no published artifact for an updater to
- *    find.
+ * Whether this build can self-update, else why. Pure for testing. Checked in order: unpackaged
+ * builds (electron-updater declines and would sit on 'checking'), macOS (Squirrel.Mac needs a
+ * signed app and the mac build is unsigned), then anything but Windows (no published artifact).
  */
 export function describeUpdateSupport({
   platform,
@@ -88,14 +63,9 @@ export function describeUpdateSupport({
 }
 
 /**
- * The single line Settings shows for the current update state.
- *
- * Pure and here rather than inline in the screen so the wording is testable,
- * and because two of these sentences are load-bearing rather than decorative:
- * 'idle' asserts the app is up to date, which must only ever be said after a
- * check has actually come back empty, and 'ready' has to tell the user an
- * update will be applied without them doing anything, or they will assume the
- * opposite and go hunting for a button.
+ * The line Settings shows per update state. Pure so the wording is testable. Two sentences are
+ * load-bearing: 'idle' may only follow a check that came back empty, and 'ready' must say the
+ * update installs without action.
  */
 export function describeUpdateStatus(status: UpdateStatus): string {
   switch (status.state) {

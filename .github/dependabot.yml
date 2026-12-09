@@ -1,0 +1,30 @@
+# Weekly dependency update PRs for npm and the workflow actions.
+#
+# Minor and patch bumps are grouped into one PR per ecosystem to keep the
+# noise down. Major bumps are deliberately NOT grouped: each one gets its own
+# PR so it can be read, tested, and rejected on its own. CI (ci.yml) does not
+# build the installer or run the app, so a green run on a bump of electron or
+# another native/packaging dependency is not proof it still packages.
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      npm-minor-patch:
+        update-types:
+          - minor
+          - patch
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    groups:
+      actions-minor-patch:
+        update-types:
+          - minor
+          - patch

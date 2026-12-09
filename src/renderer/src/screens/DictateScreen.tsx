@@ -10,8 +10,7 @@ import { useBackendStatus } from '../hooks/useBackendStatus'
 import './DictateScreen.css'
 
 const STATUS_LABEL: Record<UseDictationSession['phase'], string> = {
-  // idle has no status label - the transcript placeholder already tells the
-  // user to press record, so a label here would just say the same thing twice.
+  // idle has no label: the transcript placeholder already says to press record.
   idle: '',
   recording: 'Listening…',
   finalizing: 'Finishing up…',
@@ -49,13 +48,7 @@ export function DictateScreen({ session }: { session: UseDictationSession }): Re
   } = session
 
   const backendStatus = useBackendStatus()
-  /**
-   * Nothing that reaches the model is offered unless the engine is actually
-   * serving. Pressing record with no model used to be allowed, fail, and
-   * report why - which meant the app's answer to "you can't do this" was a
-   * dead button plus an error message, when a dead button on its own says
-   * the same thing without the noise.
-   */
+  /** Nothing that reaches the model is offered unless the engine is serving: a dead button says it without an error message. */
   const backendReady = backendStatus.state === 'ready'
 
   const recording = phase === 'recording'
@@ -64,19 +57,14 @@ export function DictateScreen({ session }: { session: UseDictationSession }): Re
   const streamingLive = phase === 'recording' || phase === 'finalizing'
   const rewriting = phase === 'cleaning' || phase === 'transforming' || phase === 'editing'
   const busy = rewriting || phase === 'finalizing'
-  // The Revert / Show original toolbar buttons must never be actionable
-  // while text is actively streaming or being rewritten - the same window
-  // TransformBar and VoiceEditBar already disable themselves for.
+  // Revert / Show original are off while text streams or is rewritten, as TransformBar and VoiceEditBar already are.
   const toolbarActionsDisabled = recording || commandRecording || busy
-  // Only worth offering a "show original" toggle when there's an actually
-  // different raw transcript to flip to - see canShowOriginal.
+  // See canShowOriginal.
   const showOriginalAvailable = canShowOriginal({ rawTranscript, displayText })
   const showOriginalLabel = showingRaw
     ? 'Show the edited transcript'
     : 'Show the original transcript'
-  // While streaming (live audio, or a cleanup/transform/edit rewrite), render
-  // updates immediately with no transition on the text itself - only the
-  // shimmer/caret below are animated.
+  // While streaming, text updates immediately with no transition; only the shimmer/caret animate.
   const shownText = streamingLive
     ? liveText
     : phase === 'cleaning'
@@ -104,9 +92,7 @@ export function DictateScreen({ session }: { session: UseDictationSession }): Re
       </header>
 
       <div className="dictate-screen__record">
-        {/* Disabled while a spoken edit is being captured: both share the one
-            audio capture and session id, so starting a dictation mid-command
-            would tear the command's session out from under it. */}
+        {/* Disabled during a spoken edit: both share one audio capture and session id, so a dictation would tear the command's session away. */}
         <RecordButton
           recording={recording}
           disabled={busy || commandRecording || (!backendReady && !recording)}
@@ -114,20 +100,11 @@ export function DictateScreen({ session }: { session: UseDictationSession }): Re
         />
       </div>
 
-      {/* Shown for a spoken edit too - it is the same microphone, and the
-          same question of whether it is actually picking anything up. */}
+      {/* Shown for a spoken edit too: same microphone. */}
       {(recording || commandRecording) && <MicLevelMeter level={micLevel} />}
 
-      {/*
-        One short sentence saying why the button above is dead - "No model
-        installed.", not the engine's account of how it failed (that is in
-        `detail`, on the status pill's hover title and in the log).
-
-        Suppressed once a dictation is under way, and once a sessionError is
-        already up: mid-recording the backend status is either stale or about
-        to be superseded, and a failed call rejects with this same sentence -
-        so both would render, word for word identical, one above the other.
-      */}
+      {/* Why the record button is dead, in one short sentence (the engine's detail is on the status pill title and in the log).
+          Hidden mid-dictation (status stale) and when sessionError is up: a failed call rejects with this same sentence, so both would render. */}
       {backendStatus.state === 'error' &&
         backendStatus.message &&
         !recording &&
@@ -201,8 +178,7 @@ export function DictateScreen({ session }: { session: UseDictationSession }): Re
         </div>
       </div>
 
-      {/* Both reach the model, so both follow the record button: unusable
-          engine, unusable control. */}
+      {/* Both reach the model, so both follow the record button. */}
       <TransformBar
         activeMode={displayMode}
         disabled={!displayText || recording || commandRecording || !backendReady}

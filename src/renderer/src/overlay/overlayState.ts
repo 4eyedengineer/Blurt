@@ -1,8 +1,4 @@
-/**
- * Pure state machine for the push-to-talk overlay pill. Kept free of React/
- * DOM/IPC so it's trivially unit-testable (see overlayState.test.ts) -
- * useOverlayPushToTalk.ts is the only thing that dispatches into it.
- */
+/** Pure state machine for the push-to-talk overlay pill, free of React/DOM/IPC so it is unit-testable (overlayState.test.ts). */
 import { diffWords, type DiffToken } from '../lib/wordDiff'
 
 export type OverlayPhase = 'idle' | 'recording' | 'cleaning' | 'revealing' | 'done' | 'error'
@@ -16,6 +12,10 @@ export interface OverlayState {
   copied: boolean
   pasted: boolean
   pasteMessage: string | null
+  /** True when `finalText` is the raw transcript because cleanup failed - the badge says so instead of claiming a cleaned result. */
+  cleanupFailed: boolean
+  /** True when `finalText` is what a failed final pass left behind - most of the dictation, not all of it. The badge says so instead of a plain "Pasted". */
+  incomplete: boolean
   /** Set (with phase 'error') when the dictation attempt failed - see useOverlayPushToTalk. */
   errorMessage: string | null
 }
@@ -28,6 +28,8 @@ export const initialOverlayState: OverlayState = {
   copied: false,
   pasted: false,
   pasteMessage: null,
+  cleanupFailed: false,
+  incomplete: false,
   errorMessage: null
 }
 
@@ -36,8 +38,10 @@ export type OverlayAction =
   | { type: 'partial'; text: string }
   | { type: 'stop' }
   | { type: 'cancel' }
-  /** Cleanup finished - `raw` is the pre-cleanup transcript, used to compute the brief diff-reveal. */
-  | { type: 'cleaned'; raw: string; text: string }
+  /** Cleanup finished - `raw` is the pre-cleanup transcript, used to compute the brief diff-reveal. `incomplete`: the final pass failed and `raw` is its fallback. */
+  | { type: 'cleaned'; raw: string; text: string; incomplete?: boolean }
+  /** Cleanup failed after transcription succeeded - show `raw` as it is, with no diff-reveal to play. `incomplete` as for 'cleaned'. */
+  | { type: 'cleanup-failed'; raw: string; incomplete?: boolean }
   /** The diff-reveal window has elapsed - settle to the plain final text. */
   | { type: 'settle' }
   | { type: 'paste-status'; copied: boolean; pasted: boolean; message: string | null }
@@ -45,13 +49,7 @@ export type OverlayAction =
   | { type: 'failed'; message: string }
   | { type: 'reset' }
 
-/**
- * Valid transitions only - anything that doesn't make sense for the current
- * phase (e.g. a stray 'partial' after 'stop' already fired) is a no-op
- * rather than corrupting state, since IPC delivery order edge cases (a
- * late-arriving partial transcript, a duplicate cancel) shouldn't be able to
- * wedge the overlay in a broken visual state.
- */
+/** Transitions invalid for the current phase are no-ops, so a late partial or duplicate cancel can't wedge the pill. */
 export function overlayReducer(state: OverlayState, action: OverlayAction): OverlayState {
   switch (action.type) {
     case 'start':
@@ -69,7 +67,19 @@ export function overlayReducer(state: OverlayState, action: OverlayAction): Over
             ...state,
             phase: 'revealing',
             finalText: action.text,
-            diffTokens: diffWords(action.raw, action.text)
+            diffTokens: diffWords(action.raw, action.text),
+            incomplete: action.incomplete === true
+          }
+        : state
+
+    case 'cleanup-failed':
+      return state.phase === 'cleaning'
+        ? {
+            ...state,
+            phase: 'done',
+            finalText: action.raw,
+            cleanupFailed: true,
+            incomplete: action.incomplete === true
           }
         : state
 
@@ -77,9 +87,8 @@ export function overlayReducer(state: OverlayState, action: OverlayAction): Over
       return state.phase === 'revealing' ? { ...state, phase: 'done' } : state
 
     case 'paste-status':
-      // The clipboard copy/paste happens immediately on cleanup completion
-      // (see useOverlayPushToTalk) - its result can arrive while we're still
-      // in 'revealing', ahead of the diff-reveal settling to 'done'.
+      // Paste fires on cleanup completion, so its result can land while still 'revealing'. Never while recording or
+      // cleaning: that is a newer hold's pill.
       return state.phase === 'done' || state.phase === 'revealing'
         ? {
             ...state,
@@ -90,9 +99,7 @@ export function overlayReducer(state: OverlayState, action: OverlayAction): Over
         : state
 
     case 'failed':
-      // Accepted from any active phase (recording *or* cleaning) - a
-      // transcription/cleanup rejection is just as much a failed dictation
-      // as a dead microphone, and both must surface rather than be dropped.
+      // Any active phase: a transcription/cleanup rejection is as much a failed dictation as a dead mic.
       return state.phase === 'idle'
         ? state
         : { ...initialOverlayState, phase: 'error', errorMessage: action.message }
@@ -106,4 +113,42 @@ export function overlayReducer(state: OverlayState, action: OverlayAction): Over
     default:
       return state
   }
+}
+
+export interface PasteBadgeInput {
+  copied: boolean
+  pasted: boolean
+  pasteMessage: string | null
+  cleanupFailed: boolean
+  incomplete: boolean
+}
+
+/**
+ * What the badge under the final text says, and whether it is an error. Pure so the wording is testable.
+ * Names raw-transcript and partial results (and drops the tick when incomplete) so "Pasted" never reads as cleaned or complete.
+ */
+export function pasteBadge({
+  copied,
+  pasted,
+  pasteMessage,
+  cleanupFailed,
+  incomplete
+}: PasteBadgeInput): {
+  text: string
+  isError: boolean
+} {
+  const tick = incomplete ? '' : ' ✓'
+  const note = incomplete ? ' (incomplete)' : ''
+  if (pasted) {
+    return {
+      text: cleanupFailed ? `Pasted without cleanup${note}` : `Pasted${tick}${note}`,
+      isError: false
+    }
+  }
+  if (pasteMessage?.startsWith('Paste failed')) {
+    return { text: `${pasteMessage}${note}`, isError: true }
+  }
+  if (cleanupFailed && copied) return { text: `Copied without cleanup${note}`, isError: false }
+  const text = pasteMessage ?? (copied ? `Copied${tick}` : '')
+  return { text: text ? `${text}${note}` : '', isError: false }
 }

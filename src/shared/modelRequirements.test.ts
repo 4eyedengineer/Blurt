@@ -18,8 +18,14 @@ function hardware(overrides: Partial<HardwareProbeResult>): HardwareProbeResult 
 }
 
 describe('requiredDiskBytes', () => {
-  it('is 2x the download plus 1 GiB of caches - measured ratio for E2B', () => {
-    expect(requiredDiskBytes(e2b.approxSizeBytes)).toBe(2 * e2b.approxSizeBytes + GIB)
+  it('is one copy of the download plus 1 GiB of engine caches - measured for E2B', () => {
+    expect(requiredDiskBytes(e2b.approxSizeBytes)).toBe(e2b.approxSizeBytes + GIB)
+  })
+
+  it('works out to the figures the README quotes for each model', () => {
+    const gb = (id: Parameters<typeof getCatalogEntry>[0]): string =>
+      (requiredDiskBytes(getCatalogEntry(id).approxSizeBytes) / GIB).toFixed(1)
+    expect([gb('gemma-4-e2b'), gb('gemma-4-e4b'), gb('gemma-4-12b')]).toEqual(['3.4', '4.4', '7.1'])
   })
 })
 
@@ -38,11 +44,33 @@ describe('checkModelRequirements', () => {
     expect(result).toEqual({ blockers: [], notes: [] })
   })
 
-  it('blocks when free disk space is known and below the 2x+1GiB requirement', () => {
+  it('blocks when free disk space is known and below the model plus 1 GiB of caches', () => {
     const result = checkModelRequirements(e2b, hardware({ freeDiskBytes: 3 * GIB }))
     expect(result.blockers).toHaveLength(1)
-    expect(result.blockers[0]).toMatch(/free/)
-    expect(result.blockers[0]).toMatch(/3\.0 GB/)
+    expect(result.blockers[0]).toMatch(/Needs about 3\.4 GB free/)
+    expect(result.blockers[0]).toMatch(/has 3\.0 GB/)
+  })
+
+  it('does not hold an installed model to the free-space check - the space is already spent', () => {
+    const result = checkModelRequirements(e2b, hardware({ freeDiskBytes: 2 * GIB }), {
+      installed: true
+    })
+    expect(result).toEqual({ blockers: [], notes: [] })
+  })
+
+  it('still holds an installed model to RAM and VRAM, which decide whether it can run', () => {
+    const result = checkModelRequirements(
+      e2b,
+      hardware({
+        freeDiskBytes: 1 * GIB,
+        totalRamBytes: 3 * GIB,
+        gpus: [{ name: 'Integrated', dedicatedVramBytes: 512 * 1024 * 1024 }]
+      }),
+      { installed: true }
+    )
+    expect(result.blockers).toHaveLength(1)
+    expect(result.blockers[0]).toMatch(/RAM/)
+    expect(result.notes).toHaveLength(1)
   })
 
   it('does not block on disk when freeDiskBytes is unknown (null) - never guesses', () => {

@@ -1,31 +1,10 @@
 /**
- * Collapses an accidentally repeated phrase before cleanup ever sees it.
- *
- * Cleanup's prompt has always said to remove accidentally repeated words,
- * and the model does that reliably for a single word ("still still", "web
- * web", "me me"). Hand it a repeated *phrase* and it does something else. A
- * real dictation:
- *
- *     Can you fix the pre existing pre existing test issues ...
- *
- * came back as "Can you fix the existing test issues" - both copies of "pre"
- * gone, one copy of "existing" kept, and the request now means the opposite
- * of what was said. Two rewordings of the prompt rule, with and without a
- * worked example, changed nothing; the second also made an unrelated number
- * hallucination reappear. That is the shape of a job the model should not
- * be doing at all.
- *
- * So the collapse is done here, where it cannot be half-applied, and only
- * for phrases: a run of two or more words immediately followed by the same
- * run again. Single-word repeats are deliberately left to the model, both
- * because it handles them correctly and because English has legitimate
- * ones ("I know that that is true", "had had"). A repeated multi-word
- * phrase has no such reading - the nearest thing, "again and again and
- * again", loses one "and again" and nothing else.
- *
- * Comparison ignores case and surrounding punctuation ("Pre existing, pre
- * existing"), and the copy kept is the first, so whatever punctuation the
- * recogniser attached to the second is what gets dropped.
+ * Collapses an accidentally repeated phrase before cleanup sees it. The model removes a repeated
+ * single word reliably, but given "pre existing pre existing" it dropped both copies of "pre" and
+ * kept one "existing", flipping the meaning; reworded prompts did not fix it, so it is done in code.
+ * Only a run of two or more words immediately followed by the same run is collapsed: single-word
+ * repeats stay with the model, since English has legitimate ones ("that that", "had had").
+ * Comparison ignores case and surrounding punctuation; the first copy is kept.
  */
 
 /** Longest phrase, in words, that is checked for an adjacent repeat. */
@@ -37,9 +16,7 @@ function normalizeWord(word: string): string {
 
 export function collapseRepeatedPhrases(text: string): string {
   const words = text.split(/(\s+)/)
-  // Even indices are words, odd are the whitespace between them; keeping
-  // both means the output preserves the original spacing and line breaks
-  // exactly, minus the removed run.
+  // Even indices are words, odd the whitespace between them, so the output keeps the original spacing.
   const tokens = words.filter((_, i) => i % 2 === 0)
   const gaps = words.filter((_, i) => i % 2 === 1)
   const norm = tokens.map(normalizeWord)

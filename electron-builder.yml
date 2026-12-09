@@ -146,11 +146,14 @@ mac:
         - arm64
   category: public.app-category.productivity
   icon: build/icon.icns
-  # Matches the floor of the arm64 wheel above - litert-lm-api has never
-  # published for anything earlier than 12.0, so there's no point letting
-  # the app install on an older macOS just to hit the same first-run pip
-  # failure the x86_64 case would hit.
-  minimumSystemVersion: '12.0'
+  # Matches the floor of the strictest macOS wheel first-run setup installs:
+  # onnxruntime 1.24.4 (pinned in src/main/runtime/venvResolver.ts) publishes
+  # only macosx_14_0_arm64 wheels, which is tighter than litert-lm-api's
+  # macosx_12_0_arm64 above. On macOS 12 or 13 pip would find no compatible
+  # wheel and fail on the setup screen, so there's no point letting the app
+  # install on anything older than 14.0 just to hit that failure - the same
+  # reasoning as the x86_64 case above.
+  minimumSystemVersion: '14.0'
   # electron-builder's own default, stated here explicitly: the entitlements
   # below (JIT, unsigned executable memory, microphone) only matter at all
   # when hardened runtime is actually on, so this line makes that dependency

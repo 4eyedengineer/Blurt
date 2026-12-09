@@ -3,94 +3,77 @@ import { existsSync } from 'fs'
 import { EventEmitter } from 'events'
 import type { Accelerator } from '../../shared/types'
 import { log } from '../log'
-import { reclaimPortForSpawn, removePidFile, writePidFile } from './portGuard'
 
 export type SidecarState = 'stopped' | 'starting' | 'ready' | 'restarting' | 'error'
 
 /**
- * Matches `serve_gpu.py`'s `BLURT_EFFECTIVE_BACKEND=gpu`/`=cpu` stdout
- * marker line (see that file's "Effective-backend reporting" doc comment).
- * Exported so it can be unit-tested without spawning a real process.
+ * What a sidecar failure was about, so `BackendController` can word it. Unset when the engine itself
+ * failed (the common case); named only when the cause is something else, so a missing Python
+ * runtime is not reported as a model load failure. 'disk-full' comes from the recogniser download.
  */
+export type SidecarFailureKind = 'missing-runtime' | 'disk-full'
+
+/** What a full drive says on screen, wherever it surfaces - a model or recogniser download. */
+export const DISK_FULL_MESSAGE = 'Not enough disk space.'
+
+/** Whether a failure's text is a full drive (Node, Python or Windows wording); matched on text because it can arrive as a plain message. */
+export function isDiskFullFailure(text: string): boolean {
+  return /ENOSPC|no space left on device|not enough space on the disk/i.test(text)
+}
+
+/** The most recent 'error' state a sidecar reported - see `Sidecar.getLastFailure`. */
+export interface SidecarFailure {
+  message: string
+  kind?: SidecarFailureKind
+}
+
+/** Matches `serve_gpu.py`'s `BLURT_EFFECTIVE_BACKEND=gpu|cpu` stdout marker. */
 const EFFECTIVE_BACKEND_LINE = /^BLURT_EFFECTIVE_BACKEND=(cpu|gpu)\s*$/
 
-/** Returns the accelerator reported by one line of a managed sidecar's stdout, or null if the line isn't the marker. */
+/** Returns the accelerator reported by one line of the sidecar's stdout, or null if the line isn't the marker. */
 export function parseEffectiveBackendLine(line: string): Accelerator | null {
   const match = line.match(EFFECTIVE_BACKEND_LINE)
   return match ? (match[1] as Accelerator) : null
 }
 
-/**
- * Which native-library log-line literal corroborated a real GPU backend
- * selection - see `parseGpuCorroborationLine`'s doc comment.
- */
+/** Matches `serve_gpu.py`'s `BLURT_PORT=<n>` line: the port the OS gave the server (Blurt always asks for port 0). */
+const PORT_LINE = /^BLURT_PORT=(\d{1,5})\s*$/
+
+/** Returns the port reported by one line of the sidecar's stdout, or null if the line isn't the marker. */
+export function parsePortLine(line: string): number | null {
+  const match = line.match(PORT_LINE)
+  if (!match) return null
+  const port = Number(match[1])
+  return port >= 1 && port <= 65535 ? port : null
+}
+
+/** Which native-library log literal corroborated a GPU backend - see `parseGpuCorroborationLine`. */
 export type GpuCorroborationEvidence = 'selected-adapter' | 'main-executor-settings'
 
 /**
- * Returns which literal (if any) a line of managed-sidecar output matches,
- * out of the two native-library log-line literals confirmed (via `strings`
- * on the bundled native library - see WINDOWS.md step 6, "GPU acceleration -
- * how it works and what was measured") to exist:
- *   - "Selected adapter: " - Dawn/WebGPU's log of the physical adapter it
- *     actually picked, e.g. WINDOWS.md's real captured example (adapter name
- *     genericized here):
- *     "Selected adapter: NVIDIA GeForce RTX Laptop GPU, arch=<arch>,
- *     vendor=nvidia, backend=Direct3D 12, adapterType=Discrete GPU".
- *   - "MainExecutorSettings: backend: GPU" - the engine's own log of which
- *     backend the *main* model executor was actually configured with.
- * Neither is the same kind of evidence as `serve_gpu.py`'s
- * `BLURT_EFFECTIVE_BACKEND=gpu` marker, which only means "engine creation
- * didn't raise" (see that file's "Effective-backend reporting" doc comment)
- * - these are independent confirmation, from the native library itself, that
- * a real GPU backend was engaged. Matched case-sensitively against exactly
- * those literals - a false "confirmed" here is worse than a false
- * "unconfirmed" (see `Sidecar.warnIfGpuUnconfirmed`), so this deliberately
- * does not try to be clever about variant phrasing. Exported so it's
- * unit-testable without spawning a real process.
+ * Which of two native-library log literals (both present in the bundled library, see WINDOWS.md) a
+ * line matches: "Selected adapter: ... GPU" or "MainExecutorSettings: backend: GPU". Independent of
+ * the `BLURT_EFFECTIVE_BACKEND=gpu` marker, which only means engine creation did not raise. Matched
+ * narrowly and case-sensitively: a false "confirmed" is worse than a false "unconfirmed".
  */
 export function parseGpuCorroborationLine(line: string): GpuCorroborationEvidence | null {
   if (line.includes('MainExecutorSettings: backend: GPU')) return 'main-executor-settings'
-  // "Selected adapter: " alone isn't GPU-specific - a CPU/software adapter
-  // would print the same line, just naming a non-GPU adapterType - so this
-  // only counts as corroboration when the same line's adapter description
-  // also says GPU.
+  // "Selected adapter: " alone is not GPU-specific (a software adapter prints it too), so also
+  // require GPU in the adapter description.
   if (line.includes('Selected adapter: ') && line.includes('GPU')) return 'selected-adapter'
   return null
 }
 
 /**
- * Whether a line of managed-sidecar output says the GPU device itself is
- * gone, rather than that one request failed.
- *
- * The distinction is the whole point. An ordinary request failure - a buffer
- * too large for the model's attention, say - leaves the process perfectly
- * healthy and the next request succeeds. A lost device does not: the ONNX
- * Runtime session and the language model are both bound to a device that no
- * longer exists, every subsequent request returns 500 forever, and the
- * process stays alive throughout so nothing that watches for a dead child
- * ever fires. Observed on a real machine, after which the app served errors
- * indefinitely with no indication anything was wrong:
- *
- *     887A0007 The GPU will not respond to more commands ...
- *       The calling application should re-create the device and continue.
- *     While handling unexpected error type DeviceLost
- *     RuntimeError: INTERNAL: INTERNAL: [Device] is lost.
- *     887A0005 The GPU device instance has been suspended.
- *
- * Only Windows' `887A....` device-removal HRESULTs and the explicit
- * device-lost phrasings count. Deliberately NOT matched: `80070057`
- * (E_INVALIDARG, "The parameter is incorrect"), which is what an
- * over-large buffer produces. That one is a bad request, the device is
- * fine, and restarting the sidecar for it would turn a recoverable error
- * into a multi-second outage on every occurrence.
- *
- * Exported so it is unit-testable without a GPU or a spawned process.
+ * Whether a line of sidecar output says the GPU device itself is gone, not just that one request
+ * failed. A lost device leaves the process alive while every later request 500s, so nothing watching
+ * for a dead child ever fires. Matches Windows' `887A....` device-removal HRESULTs and the explicit
+ * device-lost phrasings. Deliberately not `80070057` (E_INVALIDARG): an over-large buffer produces
+ * it, the device is fine, and restarting would turn a recoverable error into an outage.
  */
 export function isDeviceLostLine(line: string): boolean {
-  // DXGI device-removal reasons: HUNG (887A0006), REMOVED (887A0005),
-  // RESET (887A0007), DRIVER_INTERNAL_ERROR (887A0020). Matched as a family
-  // rather than one at a time - they differ only in whose fault it was, and
-  // the response to every one of them is the same.
+  // DXGI device-removal reasons (HUNG 887A0006, REMOVED 887A0005, RESET 887A0007,
+  // DRIVER_INTERNAL_ERROR 887A0020), matched as a family: the response is the same for all.
   if (/\b887A00[0-9A-F]{2}\b/i.test(line)) return true
   if (line.includes('[Device] is lost')) return true
   if (/\bDeviceLost\b/.test(line)) return true
@@ -99,378 +82,52 @@ export function isDeviceLostLine(line: string): boolean {
 }
 
 export interface SidecarOptions {
-  mode: 'managed' | 'external'
-  /** Base URL to use directly when mode === 'external'. */
-  externalUrl: string
-  /** Command template for mode === 'managed', see SidecarSettings.managedCommand. */
-  managedCommand: string
-  /** Absolute path to the .litertlm model file, substituted into `{modelPath}`. */
-  modelPath: string
-  port: number
-  /** Absolute path to `resources/serve_gpu.py`, substituted into `{wrapperPath}` - see `Accelerator`'s doc comment in shared/types.ts. Harmless to pass even when the template doesn't reference it. */
-  wrapperPath?: string
-  /** Absolute path to the resolved runtime venv's python interpreter, substituted into `{venvPython}` - see `venvResolver.ts` and `Accelerator`'s doc comment in shared/types.ts. Harmless to pass even when the template doesn't reference it. */
-  venvPython?: string
-  /** Absolute path to the resolved runtime venv's `litert-lm` console-script CLI, substituted into `{litertLmCli}` - see `venvResolver.ts`. Harmless to pass even when the template doesn't reference it. */
-  litertLmCli?: string
-  /** Extra environment variables merged over `process.env` for the spawned process (e.g. `LITERT_LM_DIR`, see ModelManager). Managed mode only. */
+  /** Absolute path to the runtime's Python interpreter - see `venvResolver.ts`. */
+  pythonPath: string
+  /** Absolute path to `resources/serve_gpu.py`. */
+  scriptPath: string
+  /** Extra environment variables merged over `process.env` for the spawned process (e.g. `LITERT_LM_DIR`, see ModelManager). */
   env?: Record<string, string>
   /** Overridable for tests; defaults below. */
   readyTimeoutMs?: number
   readyPollIntervalMs?: number
-  /**
-   * Absolute path to a small JSON file (`userData/sidecar.pid`) used to
-   * detect + reclaim a stale managed sidecar left running by a previous,
-   * uncleanly-exited instance of this app before spawning a new one on the
-   * same port - see `portGuard.ts`'s doc comment for the bug this fixes.
-   * Managed mode only; omitted entirely (e.g. in tests), the hygiene step
-   * is simply skipped.
-   */
-  pidFilePath?: string
-}
-
-/** Outcome of `resolveImportCli` - see its doc comment. */
-export type ImportCliResolution = { ok: true; cli: string } | { ok: false; error: string }
-
-/** Matches `litert-lm`/`litert-lm.exe` by name only (any path prefix). */
-const LITERT_LM_CLI_NAME = /^litert-lm(\.exe)?$/i
-/** Matches a Python interpreter by name only: `python`, `python3`, `python3.11`, `python.exe`, `python3.exe`, ... */
-const PYTHON_INTERPRETER_NAME = /^python(?:\d+(?:\.\d+)?)?(\.exe)?$/i
-
-/** The path-separator-agnostic last component of a path (works for both `/` and `\`-separated paths, regardless of host OS). */
-function baseName(path: string): string {
-  const normalized = path.replace(/\\/g, '/')
-  const idx = normalized.lastIndexOf('/')
-  return idx === -1 ? path : path.slice(idx + 1)
-}
-
-/** Whether `path` looks like a Windows-style path (backslashes, a drive letter, or a `.exe` suffix) as opposed to a posix one - used only to decide which sibling-CLI convention (`Scripts\...exe` vs `bin/...`) to apply, never to decide *whether* to resolve at all. */
-function looksWindowsStyle(path: string): boolean {
-  return path.includes('\\') || /^[A-Za-z]:/.test(path) || path.toLowerCase().endsWith('.exe')
 }
 
 /**
- * Whether `path` is an ABSOLUTE path - Windows drive-letter (`C:\...` or
- * `C:/...`), Windows UNC (`\\server\share\...`), or posix (`/...`) - as
- * opposed to a bare name or a relative path. Deliberately not node's own
- * `path.isAbsolute`, which reasons in terms of the *host* OS's conventions
- * and would misjudge a Windows-style path when this app is built/tested on
- * Linux/Mac (same reason `looksWindowsStyle` exists as its own thing rather
- * than reusing node's `path` module). Used only to decide *whether* a
- * managed command's binary is eligible for the existence pre-flight in
- * `isMissingManagedBinary` - never to resolve or normalize the path itself.
+ * How long a child has to announce its port, answer HTTP and print the effective-backend marker.
+ * Covers the whole eager model load, plus ~15 s of cold GPU shader compile.
  */
-function isAbsolutePath(path: string): boolean {
-  if (path.startsWith('/')) return true
-  if (path.startsWith('\\\\')) return true
-  if (/^[A-Za-z]:[\\/]/.test(path)) return true
-  return false
-}
-
-/**
- * Whether `binary` - the rendered managed command's first token, about to be
- * passed to `spawn()` - is an absolute path that does not exist on disk.
- * Real incident this fixes: a user's settings.json carried a stale absolute
- * interpreter path (`...\WindowsEloquent\venv\Scripts\python.exe`) left over
- * from before the app was renamed, so that runtime dir no longer existed.
- * Spawning it produced a bare `spawn ... ENOENT` with no actionable message,
- * and - worse - the GPU->CPU fallback retry (`canRetryGpuFallbackOnCpu`)
- * treated the dead process as a GPU crash and burned its one retry on a
- * failure that was never about the GPU. Checking this *before* ever calling
- * `spawn()` (see `Sidecar.spawnManaged`) lets the caller fail fast with a
- * clear message instead of either of those.
- *
- * Deliberately only checks ABSOLUTE paths. A bare name like `litert-lm` (or
- * any relative path) is resolved by the OS via PATH/cwd at spawn time - this
- * function has no reliable way to predict that resolution, and a false
- * "missing" verdict on a bare name would break an otherwise-working custom
- * command. So a non-absolute binary is never flagged, full stop.
- *
- * Takes an injectable existence-check function (defaulting to the real
- * `fs.existsSync`) so this - and the `spawnManaged` pre-flight that calls it
- * - stay testable without touching the real filesystem.
- */
-export function isMissingManagedBinary(
-  binary: string,
-  exists: (path: string) => boolean = existsSync
-): boolean {
-  return isAbsolutePath(binary) && !exists(binary)
-}
-
-/**
- * The actionable error message for a binary `isMissingManagedBinary` flagged
- * - names the exact path that's missing and points at the one-click fix
- * (the "Reset to default" button next to the managed-command field in
- * Settings > Advanced, see SettingsScreen.tsx) rather than leaving the user
- * with a bare ENOENT to decode.
- */
-export function describeMissingManagedBinary(binary: string): string {
-  return (
-    `Sidecar command's interpreter/binary was not found: "${binary}". This usually means ` +
-    `the app was moved, renamed, or upgraded (or the command was hand-edited) and the path ` +
-    `no longer points anywhere real. Fix it in Settings > Advanced - use "Reset to default" ` +
-    `next to the command field, or correct the path yourself.`
-  )
-}
-
-/**
- * Whether a *rendered* managed command's argv references the
- * `serve_gpu.py` wrapper - the deterministic rule (see `waitUntilReady`)
- * for whether the `BLURT_EFFECTIVE_BACKEND` marker is required before
- * reporting ready. A plain `litert-lm serve` never prints
- * that marker, so requiring it there would mean *never* becoming ready -
- * checked against the actual argv the child is about to be spawned with, so
- * a custom managed command is handled correctly either way.
- */
-export function commandReferencesServeGpuWrapper(args: string[]): boolean {
-  return args.some((arg) => baseName(arg).toLowerCase() === 'serve_gpu.py')
-}
-
-/**
- * Resolves the `litert-lm` CLI to run the `import` step with, from a managed
- * sidecar command *template* (`SidecarSettings.managedCommand`) - NOT
- * necessarily the same binary used to `serve`. The two can differ: the
- * default template is `python "{wrapperPath}" serve ...` (see
- * `DEFAULT_MANAGED_COMMAND` in shared/types.ts), whose first token is
- * a *Python interpreter*, not `litert-lm` - naively using it for `import`
- * produces `python import <file> <alias>`, which is nonsense (this was a
- * real bug: it spawned the system Python instead of `litert-lm`, then failed
- * with a confusing "can't open file 'import'" error).
- *
- * Deterministic, no probing/PATH-searching/trying-multiple-candidates:
- *  - if the first token's *name* already looks like the `litert-lm` CLI
- *    (`litert-lm` or `litert-lm.exe`, any path or none) - use it as-is.
- *  - if the first token's name looks like a Python interpreter AND it has an
- *    actual directory component (i.e. it's a real path into a venv, not a
- *    bare name PATH would resolve unpredictably) - the CLI is the sibling
- *    console-script installed into the same venv: `<venvRoot>\Scripts\
- *    litert-lm.exe` for a Windows-style interpreter path, or `<venvRoot>/bin/
- *    litert-lm` for a posix-style one, where `<venvRoot>` is the interpreter
- *    path's grandparent directory (`.../venv/Scripts/python.exe` ->
- *    `.../venv`, `.../venv/bin/python` -> `.../venv`).
- *  - anything else - including a *bare* Python interpreter name with no
- *    directory component (exactly the nondeterministic case above: which
- *    `python` PATH picks depends on machine/session state, not something
- *    this app controls) - is a hard error: no import command can be safely
- *    derived, so the caller must surface this as a failed rebuild/download
- *    rather than guessing.
- */
-export function resolveImportCli(managedCommand: string): ImportCliResolution {
-  const binary = tokenizeCommand(managedCommand)[0]
-  if (!binary) {
-    return {
-      ok: false,
-      error: `Managed sidecar command is empty - nothing to derive the litert-lm import CLI from: "${managedCommand}"`
-    }
-  }
-
-  const name = baseName(binary)
-
-  if (LITERT_LM_CLI_NAME.test(name)) {
-    return { ok: true, cli: binary }
-  }
-
-  if (PYTHON_INTERPRETER_NAME.test(name)) {
-    if (binary === name) {
-      // A bare interpreter name, e.g. "python" - no directory to derive a
-      // venv root from. This is the exact bug: PATH resolution for this is
-      // nondeterministic (may pick a system Python instead of the app's
-      // venv) - see this function's doc comment.
-      return {
-        ok: false,
-        error:
-          `Managed command's binary is a bare Python interpreter ("${binary}") with no path - ` +
-          `resolving it via PATH is nondeterministic and may not be the app's own venv. ` +
-          `Use the venv's absolute python path in the managed command instead ` +
-          `(looked for: an absolute path ending in python/python.exe, so a sibling litert-lm CLI could be derived).`
-      }
-    }
-
-    const normalized = binary.replace(/\\/g, '/')
-    const lastSlash = normalized.lastIndexOf('/')
-    const secondLastSlash = normalized.lastIndexOf('/', lastSlash - 1)
-    if (secondLastSlash === -1) {
-      return {
-        ok: false,
-        error:
-          `Managed command's Python interpreter path ("${binary}") isn't inside a venv's ` +
-          `Scripts/bin directory - can't derive a sibling litert-lm CLI from it ` +
-          `(looked for at least two directory levels above the interpreter, e.g. ".../venv/Scripts/python.exe" or ".../venv/bin/python").`
-      }
-    }
-
-    const venvRoot = normalized.slice(0, secondLastSlash)
-    const cli = looksWindowsStyle(binary)
-      ? `${venvRoot.replace(/\//g, '\\')}\\Scripts\\litert-lm.exe`
-      : `${venvRoot}/bin/litert-lm`
-    return { ok: true, cli }
-  }
-
-  return {
-    ok: false,
-    error:
-      `Can't derive the litert-lm import CLI from managed command's binary "${binary}" ` +
-      `(looked for: a name matching litert-lm/litert-lm.exe, or a python/python3/python.exe ` +
-      `interpreter path inside a venv's Scripts/bin directory).`
-  }
-}
-
-/**
- * Like `resolveImportCli`, but aware of the `{venvPython}`/`{litertLmCli}`
- * placeholders the default managed command now uses (see
- * `DEFAULT_MANAGED_COMMAND` in shared/types.ts) - those are template
- * placeholders, not real paths, so the name-sniffing in `resolveImportCli`
- * can't (and shouldn't have to) understand them. If the *template* (not the
- * rendered argv) references either placeholder, the import CLI is just
- * `venvPaths.litertLmExe` directly - the same source of truth
- * `BackendController` renders `{litertLmCli}` from at spawn time. Any other
- * (custom, hand-edited) command template falls through to `resolveImportCli`
- * unchanged, so a literal absolute path keeps working exactly as before.
- */
-export function resolveManagedCliForImport(
-  managedCommand: string,
-  venvPaths?: { litertLmExe: string }
-): ImportCliResolution {
-  const usesVenvPlaceholder =
-    managedCommand.includes('{venvPython}') || managedCommand.includes('{litertLmCli}')
-  if (usesVenvPlaceholder) {
-    if (!venvPaths) {
-      return {
-        ok: false,
-        error:
-          `Managed command references {venvPython}/{litertLmCli} but no runtime venv has been ` +
-          `resolved (this is expected only on non-Windows dev builds) - use an absolute ` +
-          `interpreter/CLI path in the managed command instead.`
-      }
-    }
-    return { ok: true, cli: venvPaths.litertLmExe }
-  }
-  return resolveImportCli(managedCommand)
-}
-
-/**
- * Rewrites an `ImportCliResolution` failure into something a user can act
- * on, for display in Settings.
- *
- * The errors above are written for whoever is debugging this code, and they
- * are the right level of detail for the log. But they are also handed
- * straight to the Settings screen, where a user who pressed Download reads
- * sentences like "Can't derive the litert-lm import CLI from managed
- * command's binary" - naming an internal function's job, an internal
- * component, and a setting most people will never open. There is nothing in
- * that a person can do something about.
- *
- * So: the precise text keeps going to the log (every caller already logs it
- * before calling this), and the screen gets one plain sentence and one
- * suggested action. Matching on the internal wording rather than on an error
- * code is deliberate - these strings are defined a few lines above in this
- * same file, the mapping is total (there is always a fallback), and a missed
- * match degrades to the generic message rather than to nothing.
- */
-export function describeImportFailureForUser(error: string): string {
-  // The runtime venv is missing entirely. On Windows/macOS that means
-  // first-run setup has not completed, which a relaunch re-attempts.
-  if (/no runtime venv has been resolved/i.test(error)) {
-    return (
-      "Blurt's Python runtime isn't ready yet. Restart Blurt to finish setting it up, " +
-      'then try the download again.'
-    )
-  }
-  // A hand-edited command that cannot be resolved into an importer. The
-  // Advanced section has a "Reset to default" button for exactly this.
-  if (
-    /bare Python interpreter|Can't derive the litert-lm import CLI|command is empty/i.test(error)
-  ) {
-    return (
-      "Blurt couldn't work out how to install the model, because the engine command in " +
-      'Settings > Advanced has been changed. Use "Reset to default" there, then try again.'
-    )
-  }
-  return (
-    "Blurt couldn't install the model. See Settings > Advanced > Open logs folder for the " +
-    'details.'
-  )
-}
-
-const DEFAULT_READY_TIMEOUT_MS = 60_000
+const READY_TIMEOUT_MS = 90_000
 const DEFAULT_READY_POLL_INTERVAL_MS = 500
 const MAX_RESTARTS = 3
 
 /**
- * How long to wait for the `BLURT_EFFECTIVE_BACKEND` marker specifically,
- * once a managed command is known to reference `serve_gpu.py` (see
- * `commandReferencesServeGpuWrapper`) - separate from (and longer than) the
- * plain HTTP-readiness timeout, since a cold GPU shader compile can take up
- * to ~15s on top of normal engine load (see `serve_gpu.py`'s doc comment),
- * and this needs headroom above that. If the marker still hasn't arrived by
- * this deadline, the sidecar is reported as an error state, not silently
- * "ready" without having confirmed which backend it's actually running on
- * - this is the fix for a real bug where a sidecar reported ready in 64ms,
- * far too fast for a real eager engine load, because something else
- * entirely was answering its port (see `portGuard.ts`).
+ * How long a restarted child must stay ready before the restart budget is handed back, so a
+ * long-lived tray app does not spend its restarts on unrelated blips and then give up for good.
  */
-const MARKER_TIMEOUT_MS = 90_000
+const RESTART_BUDGET_RESET_MS = 10 * 60_000
 
-/** Cap on a single logged child-output line (see `logChildLine`) - long enough to be useful, short enough that a runaway line (e.g. a native stack trace with no newlines) can't blow up main.log. */
+/** How long `stopAndWait` waits for a killed child to exit before carrying on without it. */
+const STOP_EXIT_TIMEOUT_MS = 5000
+
+/** Cap on one logged child-output line, so a runaway line (e.g. a native stack trace with no newlines) cannot blow up main.log. */
 const MAX_LOGGED_LINE_LENGTH = 500
 
-/** How many of the managed child's most recent stdout/stderr lines are kept in memory to surface in an error message if it exits unexpectedly (see the 'exit'/'error' handlers) - the fix for a real blind spot: a child that died within its startup window left zero trace of why in main.log. */
+/** Child output lines kept in memory to surface in an error message if it exits unexpectedly. */
 const LAST_OUTPUT_LINES_KEPT = 20
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
-/** Minimal shell-like tokenizer: splits on whitespace, respecting "..."/'...' quoting. No shell semantics beyond that (no pipes/env expansion) - the process is spawned directly, never through a shell. */
-export function tokenizeCommand(template: string): string[] {
-  const matches = template.match(/"([^"]*)"|'([^']*)'|\S+/g) ?? []
-  return matches.map((m) => {
-    if ((m.startsWith('"') && m.endsWith('"')) || (m.startsWith("'") && m.endsWith("'"))) {
-      return m.slice(1, -1)
-    }
-    return m
-  })
-}
-
-export function renderManagedCommand(
-  template: string,
-  vars: {
-    modelPath: string
-    port: number
-    wrapperPath?: string
-    venvPython?: string
-    litertLmCli?: string
-  }
-): string[] {
-  const rendered = template
-    .replaceAll('{modelPath}', vars.modelPath)
-    .replaceAll('{port}', String(vars.port))
-    .replaceAll('{wrapperPath}', vars.wrapperPath ?? '')
-    .replaceAll('{venvPython}', vars.venvPython ?? '')
-    .replaceAll('{litertLmCli}', vars.litertLmCli ?? '')
-  return tokenizeCommand(rendered)
-}
-
 /**
- * Env var name `resources/serve_gpu.py`'s parent watchdog reads (see that
- * file's "Parent watchdog" doc comment) - the Electron main process's own
- * pid, so the wrapper can detect this process dying (crash *or* clean quit
- * alike) and shut itself down instead of leaking the GPU/CPU engine (and
- * its VRAM/RAM) as an orphan until the *next* launch's pid-file hygiene
- * (`portGuard.ts`) notices and kills it. That hygiene step is next-launch
- * cleanup; this env var is what makes crash-time cleanup possible at all.
+ * Env var `serve_gpu.py`'s parent watchdog reads: the Electron main process's pid, so the wrapper
+ * shuts itself down if this process dies (crash or quit) instead of orphaning the engine and its VRAM.
  */
 export const PARENT_PID_ENV_VAR = 'BLURT_PARENT_PID'
 
-/**
- * Builds the full env for a managed spawn: `baseEnv` overridden by any
- * caller-supplied `extraEnv`, with `PARENT_PID_ENV_VAR` always set to
- * `parentPid` last so it can never be shadowed by a custom `env` value.
- * Set unconditionally for *every* managed spawn (not just the GPU wrapper)
- * - a plain `litert-lm serve` child simply never reads it, so this is a
- * harmless no-op there. Pure/testable without spawning a real process.
- */
-export function buildManagedChildEnv(
+/** `baseEnv` overridden by `extraEnv`, with `PARENT_PID_ENV_VAR` set last so it cannot be shadowed. */
+export function buildChildEnv(
   baseEnv: NodeJS.ProcessEnv,
   extraEnv: Record<string, string> | undefined,
   parentPid: number
@@ -483,67 +140,57 @@ export function buildManagedChildEnv(
 }
 
 /**
- * Owns the lifecycle of the LiteRT-LM sidecar HTTP server: spawning it (in
- * 'managed' mode) or just pointing at a user-provided URL (in 'external'
- * mode), polling until it answers, and auto-restarting with backoff if it
- * dies unexpectedly. Emits 'state' (SidecarState, message?), 'log'
- * (string), and 'effective-accelerator' (Accelerator - see
- * `getEffectiveAccelerator`) events; never throws out of event handlers.
+ * Owns the sidecar HTTP server's lifecycle: spawn, poll until it answers, auto-restart with backoff.
+ * Every spawn asks for port 0 and learns the real port from `BLURT_PORT`, so `getBaseUrl()` always
+ * names the current child. Emits 'state' (SidecarState, message?, SidecarFailureKind? - only with
+ * 'error'), 'log' (string) and 'effective-accelerator' (Accelerator); never throws out of handlers.
  */
 export class Sidecar extends EventEmitter {
   private proc: ChildProcess | null = null
   private state: SidecarState = 'stopped'
   private restarts = 0
   private stopping = false
-  private readonly baseUrl: string
+  /** The port the current child reported - null until it does, and again once it is gone. See `getBaseUrl`. */
+  private port: number | null = null
   /** See `getEffectiveAccelerator`. Reset on every (re)spawn. */
   private effectiveAccelerator: Accelerator | null = null
   /** Holds a possibly-incomplete trailing line across stdout chunk boundaries. */
   private stdoutTail = ''
   /** Same as `stdoutTail`, for stderr. */
   private stderrTail = ''
-  /** Whether the current spawn's argv references `serve_gpu.py` - see `commandReferencesServeGpuWrapper`. Determines whether `waitUntilReady` requires the effective-backend marker. Reset on every (re)spawn. */
-  private markerRequired = false
-  /** Ring buffer (see `LAST_OUTPUT_LINES_KEPT`) of the current child's most recent logged output lines, for `buildLastOutputSummary`. Reset on every (re)spawn. */
+  /** Ring buffer (see `LAST_OUTPUT_LINES_KEPT`) of the child's latest output lines, for `buildLastOutputSummary`. Reset per spawn. */
   private lastOutputLines: string[] = []
   /** Human-readable detail about the most recent unexpected spawn failure/exit, if any - surfaced by `waitUntilReady` when it notices the child is gone. */
   private lastExitDetail: string | undefined
   /** Whether this sidecar has ever reached 'ready'. Gates auto-restart - see `scheduleRestart`. */
   private hasBeenReady = false
   /**
-   * Whether the one-shot GPU->CPU fallback retry (see `start()`) has already
-   * been attempted for this Sidecar instance - never reset, so it can fire
-   * at most once per instance no matter how many times the child is
-   * respawned afterwards (both the retry itself and, once `hasBeenReady`,
-   * any later crash-restart via `scheduleRestart` - see `spawnManaged`'s use
-   * of this flag to keep forcing CPU on every subsequent spawn).
+   * Whether the one-shot GPU->CPU retry (see `start()`) has been used. Never reset: it fires at most
+   * once per instance, and every later spawn keeps forcing CPU.
    */
   private gpuFallbackRetried = false
-  /**
-   * Whether a native adapter/backend log line corroborating a genuine GPU
-   * selection (see `parseGpuCorroborationLine`) has been observed on the
-   * current child's stdout/stderr. Reset on every (re)spawn - it's a fact
-   * about *this* child's output, not the Sidecar instance overall.
-   */
+  /** Whether a native log line corroborating a real GPU selection (see `parseGpuCorroborationLine`) was seen on this child's output. Reset per spawn. */
   private sawGpuCorroboration = false
-  /**
-   * Whether this child has already been killed for a lost GPU device (see
-   * `noteDeviceLoss`). Reset on every (re)spawn: the whole point of the
-   * restart is that the new child gets a fresh device, so it starts out
-   * entitled to lose it again.
-   */
+  /** Whether this child was already killed for a lost GPU device (see `noteDeviceLoss`). Reset per spawn so a fresh device can be lost again. */
   private deviceLost = false
+  /** Resolves once the most recently spawned child has exited (or failed to spawn). Replaced on every (re)spawn; null before the first. See `stopAndWait`. */
+  private childExited: Promise<void> | null = null
+  /** Pending hand-back of the restart budget (see `RESTART_BUDGET_RESET_MS`); armed when a restarted child becomes ready, cleared when it stops being one. */
+  private restartBudgetTimer: ReturnType<typeof setTimeout> | null = null
+  /** Set by every 'error' state, cleared by any other - see `getLastFailure`. */
+  private lastFailure: SidecarFailure | undefined
 
   constructor(private readonly options: SidecarOptions) {
     super()
-    this.baseUrl =
-      options.mode === 'external'
-        ? options.externalUrl.replace(/\/+$/, '')
-        : `http://127.0.0.1:${options.port}`
   }
 
-  getBaseUrl(): string {
-    return this.baseUrl
+  /**
+   * Where the current child listens, or null while there is none (before it reports its port, and
+   * from its death until the next one's). Never a stale port: a freed port can go to another
+   * program, and requests carry the user's audio. Read per request; do not cache across a restart.
+   */
+  getBaseUrl(): string | null {
+    return this.port === null ? null : `http://127.0.0.1:${this.port}`
   }
 
   getState(): SidecarState {
@@ -551,147 +198,142 @@ export class Sidecar extends EventEmitter {
   }
 
   /**
-   * The accelerator the managed sidecar's engine actually ended up on, once
-   * `serve_gpu.py`'s `BLURT_EFFECTIVE_BACKEND` marker has been observed
-   * on its stdout - null until then, or always (mode === 'external', or a
-   * managed command that isn't the GPU wrapper - e.g. plain `litert-lm
-   * serve`, which never prints the marker). Also emitted as an
-   * `'effective-accelerator'` event as soon as it's known.
+   * Why the sidecar is in the 'error' state, undefined otherwise. `start()` resolves rather than
+   * rejects on a refused spawn, so this is how a later `getState()` caller learns why.
    */
+  getLastFailure(): SidecarFailure | undefined {
+    return this.lastFailure
+  }
+
+  /** The accelerator the engine actually ended up on, from the `BLURT_EFFECTIVE_BACKEND` marker; null until seen. Also emitted as 'effective-accelerator'. */
   getEffectiveAccelerator(): Accelerator | null {
     return this.effectiveAccelerator
   }
 
-  /** Starts (spawning if managed) and resolves once the server answers, or rejects on timeout. */
+  /** Spawns the child and resolves once the server answers, or rejects on timeout. */
   async start(): Promise<void> {
     this.stopping = false
     this.setState('starting')
 
-    if (this.options.mode === 'managed') {
-      const spawned = await this.spawnManaged()
-      if (!spawned) return // setState('error', ...) already called - port hygiene refused to spawn.
-    }
+    if (!this.spawnChild()) return // setState('error', ...) already called - the runtime is missing.
 
     try {
       await this.waitUntilReady()
     } catch (err) {
       if (!this.canRetryGpuFallbackOnCpu()) throw err
-      // Real gap this closes: serve_gpu.py forces every managed sidecar onto
-      // GPU with no in-app way to disable it (the only override,
-      // LITERT_LM_SERVE_BACKEND=cpu, is an env var nothing in this app sets),
-      // and its own `except RuntimeError` fallback (see that file's
-      // "Fallback" doc comment) only catches a *handled* GPU-init failure -
-      // it can never catch the process dying outright, e.g. a native crash
-      // from VRAM exhaustion on a small GPU. Without this, that would
-      // permanently brick startup on such a machine. So: exactly one retry,
-      // forcing CPU via the child env - see `spawnManaged`'s use of
-      // `gpuFallbackRetried`. If this CPU attempt also fails, its rejection
-      // propagates below unchanged - no further retries.
+      // One CPU retry for a GPU-forced child that died before ever becoming ready (e.g. a native
+      // crash from VRAM exhaustion, which serve_gpu.py's in-process fallback cannot catch).
+      // `spawnChild` keeps CPU forced on every later spawn.
       this.gpuFallbackRetried = true
       const detail = err instanceof Error ? err.message : String(err)
       log.warn(
         `sidecar: GPU-forced sidecar died before ever becoming ready (${detail}) - ` +
           'retrying once with LITERT_LM_SERVE_BACKEND=cpu'
       )
-      this.setState('starting', 'GPU sidecar failed to start - retrying once on CPU…')
-      const spawned = await this.spawnManaged()
-      if (!spawned) return // setState('error', ...) already called - port hygiene refused to spawn.
+      this.setState('starting', 'Retrying on CPU…')
+      if (!this.spawnChild()) return // setState('error', ...) already called - the runtime is missing.
       await this.waitUntilReady()
     }
 
     if (!this.stopping) {
-      log.info(`sidecar: ready at ${this.baseUrl}`)
+      log.info(`sidecar: ready at ${this.getBaseUrl()}`)
       this.warnIfGpuUnconfirmed()
       this.setState('ready')
     }
   }
 
   /**
-   * Whether the child that just failed `waitUntilReady` is eligible for the
-   * one-shot GPU->CPU fallback retry in `start()` - true at most once per
-   * Sidecar instance, and only when the managed command actually forces GPU
-   * (see `commandReferencesServeGpuWrapper`/`markerRequired`): a plain
-   * `litert-lm serve` has no GPU-forcing to fall back *from*, and this must
-   * never apply to a child that already reached 'ready' at some point (that
-   * failure mode is `scheduleRestart`'s ordinary crash-restart, not this).
-   *
-   * Only ever reached for a child that actually spawned. A managed command
-   * whose binary doesn't exist never gets this far: `spawnManaged` pre-flights
-   * it (see `isMissingManagedBinary`) and returns false before `spawn()` is
-   * even called, so `start()` reports the error directly and this function
-   * is never consulted. That's deliberate, not incidental - a missing
-   * executable is a configuration problem, not the mid-init GPU crash (e.g.
-   * VRAM exhaustion) this retry exists for, and treating it as one would
-   * misdiagnose the failure and waste this instance's one retry on a case it
-   * can never fix. Noted here explicitly so a future edit to this function
-   * doesn't silently re-broaden it to cover that case too.
+   * Whether the child that just failed `waitUntilReady` gets the one-shot CPU retry in `start()`:
+   * once per instance, and never after the sidecar has been ready (that is `scheduleRestart`'s job).
+   * A missing runtime never gets here (`spawnChild` returns false first), deliberately: it is not a
+   * GPU crash, and the retry would be wasted on a case it cannot fix.
    */
   private canRetryGpuFallbackOnCpu(): boolean {
-    return (
-      this.options.mode === 'managed' &&
-      this.markerRequired &&
-      !this.hasBeenReady &&
-      !this.gpuFallbackRetried
-    )
+    return !this.hasBeenReady && !this.gpuFallbackRetried
   }
 
-  /** Stops the sidecar (kills the managed process, if any) and suppresses further auto-restarts. */
+  /** Stops the sidecar (kills the child, if any) and suppresses further auto-restarts. Returns before the child has exited - see `stopAndWait`. */
   stop(): void {
     this.stopping = true
+    this.cancelRestartBudgetReset()
     this.setState('stopped')
     if (this.proc) {
       this.proc.kill()
       this.proc = null
     }
-    // A clean stop means this pid is no longer meaningful to reclaim on
-    // the next spawn - leaving it would just cost one harmless "not alive"
-    // check, but removing it now keeps the file honest.
-    if (this.options.pidFilePath) removePidFile(this.options.pidFilePath)
+    this.port = null
   }
 
   /**
-   * Renders the managed command and, if the port-hygiene guard doesn't
-   * refuse (see `portGuard.ts`), spawns it and wires up its event handlers.
-   * Resolves `true` if a spawn was actually attempted, `false` if it was
-   * refused (a matching 'error' state has already been set in that case -
-   * callers must not proceed to `waitUntilReady` when this returns false).
+   * `stop()`, then waits (bounded) for the child to be gone. A rebuild needs it so two engines never
+   * hold the model and GPU at once, and Windows keeps the model file open until the process exits.
+   * On timeout it logs and proceeds; the next child has its own port.
    */
-  private async spawnManaged(): Promise<boolean> {
-    let args: string[]
-    try {
-      args = renderManagedCommand(this.options.managedCommand, {
-        modelPath: this.options.modelPath,
-        port: this.options.port,
-        wrapperPath: this.options.wrapperPath,
-        venvPython: this.options.venvPython,
-        litertLmCli: this.options.litertLmCli
+  async stopAndWait(timeoutMs = STOP_EXIT_TIMEOUT_MS): Promise<void> {
+    const exited = this.childExited
+    this.stop()
+    if (!exited) return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timedOut = await Promise.race([
+      exited.then(() => false),
+      new Promise<boolean>((resolve) => {
+        timer = setTimeout(() => resolve(true), timeoutMs)
       })
-    } catch (err) {
-      this.setState('error', err instanceof Error ? err.message : String(err))
-      return false
+    ])
+    clearTimeout(timer)
+    if (timedOut) {
+      log.warn(`sidecar: stopped child had not exited after ${timeoutMs}ms - continuing without it`)
     }
-    const [cmd, ...rest] = args
-    if (!cmd) {
-      this.setState('error', 'Sidecar command is empty - check the managed command setting.')
-      return false
-    }
+  }
 
-    // Pre-flight the binary before ever calling spawn() - see
-    // `isMissingManagedBinary`'s doc comment for the real incident (a stale
-    // absolute path left over from an app rename/upgrade) this closes.
-    // Returning false here (not throwing) means `start()` reports the error
-    // state directly and never reaches `waitUntilReady`'s catch block at
-    // all - so the GPU->CPU fallback retry never even considers this case.
-    if (isMissingManagedBinary(cmd)) {
-      const message = describeMissingManagedBinary(cmd)
+  private cancelRestartBudgetReset(): void {
+    if (!this.restartBudgetTimer) return
+    clearTimeout(this.restartBudgetTimer)
+    this.restartBudgetTimer = null
+  }
+
+  /**
+   * Hands back the restart budget once a restarted child has stayed ready for `RESTART_BUDGET_RESET_MS`.
+   * Cancelled when the child dies, so only an unbroken stretch counts.
+   */
+  private armRestartBudgetReset(): void {
+    this.cancelRestartBudgetReset()
+    if (this.restarts === 0) return
+    const timer = setTimeout(() => {
+      this.restartBudgetTimer = null
+      if (this.stopping) return
+      log.info(
+        `sidecar: stayed ready for ${RESTART_BUDGET_RESET_MS / 60_000} minutes - ` +
+          `restart budget restored (was ${this.restarts}/${MAX_RESTARTS} used)`
+      )
+      this.restarts = 0
+    }, RESTART_BUDGET_RESET_MS)
+    // A pending reset must never be the thing keeping the process alive.
+    timer.unref?.()
+    this.restartBudgetTimer = timer
+  }
+
+  /**
+   * Spawns the engine and wires up its handlers. Returns false, with an 'error' state already set,
+   * if the interpreter or wrapper script is not on disk (callers must not go on to `waitUntilReady`).
+   * Always `--port 0`: the child reports the real port as `BLURT_PORT=<n>` (see `handleStdout`),
+   * leaving no gap between choosing a port and holding it.
+   */
+  private spawnChild(): boolean {
+    const { pythonPath, scriptPath } = this.options
+    // Before spawn(), so a missing interpreter is named as that rather than a bare ENOENT, and
+    // never mistaken for the mid-init GPU crash the CPU retry is for.
+    const missing = [pythonPath, scriptPath].find((path) => !existsSync(path))
+    if (missing) {
+      const message = `The engine's Python runtime was not found: "${missing}".`
       log.error(`sidecar: ${message}`)
-      this.setState('error', message)
+      this.setState('error', message, 'missing-runtime')
       return false
     }
+    const args = [scriptPath, 'serve', '--host', '127.0.0.1', '--port', '0', '--verbose']
 
-    // A fresh process hasn't reported anything yet - stale state from a
-    // previous attempt (e.g. a crash-restart) must not linger and be
-    // mistaken for this one's.
+    // A fresh process has reported nothing; clear stale state from the previous attempt.
+    this.port = null
     this.effectiveAccelerator = null
     this.stdoutTail = ''
     this.stderrTail = ''
@@ -699,125 +341,93 @@ export class Sidecar extends EventEmitter {
     this.lastExitDetail = undefined
     this.sawGpuCorroboration = false
     this.deviceLost = false
-    this.markerRequired = commandReferencesServeGpuWrapper(args)
-    log.info(
-      `sidecar: marker rule = ${this.markerRequired ? 'required (command references serve_gpu.py)' : 'not required (command does not reference serve_gpu.py)'}`
-    )
 
-    if (this.options.pidFilePath) {
-      const guard = await reclaimPortForSpawn({
-        port: this.options.port,
-        pidFilePath: this.options.pidFilePath
-      })
-      if (guard.action === 'error') {
-        this.setState('error', guard.message)
-        return false
-      }
-    }
-
-    log.info(`sidecar: spawn ${cmd} ${rest.join(' ')}`)
-    // Once the one-shot GPU->CPU fallback (see `start()`) has kicked in for
-    // this Sidecar instance, force CPU on every subsequent spawn too - not
-    // just the retry itself. serve_gpu.py already stays on CPU "for the rest
-    // of that process's lifetime" after its own in-process fallback (see its
-    // "Fallback" doc comment); this is the same idea one level up, for a
-    // process that died before it could even reach that fallback. Merged
-    // ahead of `this.options.env` so a custom managed env can't silently
-    // re-enable GPU on a machine already known not to support it.
+    log.info(`sidecar: spawn ${pythonPath} ${args.join(' ')}`)
+    // After the one-shot CPU fallback (see `start()`), every later spawn stays on CPU too.
     const extraEnv = this.gpuFallbackRetried
       ? { ...this.options.env, LITERT_LM_SERVE_BACKEND: 'cpu' }
       : this.options.env
-    const child = spawn(cmd, rest, {
+    const child = spawn(pythonPath, args, {
       stdio: ['ignore', 'pipe', 'pipe'],
       // Console-subsystem child of a GUI-subsystem parent: without this,
       // Windows allocates a visible conhost that steals foreground focus.
       windowsHide: true,
-      // Always includes PARENT_PID_ENV_VAR - see its doc comment for why
-      // (crash-safe cleanup via serve_gpu.py's parent watchdog).
-      env: buildManagedChildEnv(process.env, extraEnv, process.pid)
+      // Always includes PARENT_PID_ENV_VAR - see its doc comment.
+      env: buildChildEnv(process.env, extraEnv, process.pid)
     })
     this.proc = child
+    this.childExited = new Promise<void>((resolve) => {
+      // 'error' covers a spawn that never produced a process, which has no 'exit'.
+      child.once('exit', () => resolve())
+      child.once('error', () => resolve())
+    })
 
-    if (this.options.pidFilePath && child.pid) {
-      writePidFile(this.options.pidFilePath, {
-        pid: child.pid,
-        port: this.options.port,
-        startedAt: new Date().toISOString()
-      })
-    }
-
-    child.stdout?.on('data', (chunk: Buffer) => this.handleStdout(chunk))
+    child.stdout?.on('data', (chunk: Buffer) => this.handleStdout(chunk, child))
     child.stderr?.on('data', (chunk: Buffer) => this.handleStderr(chunk))
 
     child.on('error', (err) => {
       this.proc = null
+      this.port = null
+      this.cancelRestartBudgetReset()
       if (this.stopping) return
       const summary = this.buildLastOutputSummary()
       this.lastExitDetail = `spawn failed: ${err.message}${summary ? ` (${summary})` : ''}`
       log.error(`sidecar: ${this.lastExitDetail}`)
-      this.setState(
-        'error',
+      this.scheduleRestart(
         `Failed to start sidecar: ${err.message}${summary ? `. ${summary}` : ''}`
       )
-      if (this.options.pidFilePath) removePidFile(this.options.pidFilePath)
-      this.scheduleRestart()
     })
 
     child.on('exit', (code, signal) => {
       this.proc = null
+      this.port = null
+      this.cancelRestartBudgetReset()
       if (this.stopping) return
       const summary = this.buildLastOutputSummary()
       this.lastExitDetail = `exited code=${code} signal=${signal ?? 'none'}${summary ? `; ${summary}` : ''}`
       log.warn(`sidecar: ${this.lastExitDetail}`)
-      this.setState(
-        'error',
+      this.scheduleRestart(
         `Sidecar exited unexpectedly (code ${code}, signal ${signal ?? 'none'})${summary ? `. ${summary}` : ''}.`
       )
-      if (this.options.pidFilePath) removePidFile(this.options.pidFilePath)
-      this.scheduleRestart()
     })
 
     return true
   }
 
-  private scheduleRestart(): void {
-    if (this.options.mode !== 'managed') return
-    // Auto-restart is for a sidecar that *was* working and then crashed. A
-    // child that dies before ever becoming ready is a configuration/
-    // environment failure - retrying it just repeats the same failure while
-    // racing `waitUntilReady` (which is already watching the same child and
-    // will reject with the exit detail), producing a burst of contradictory
-    // 'error'/'starting' states in the UI for one underlying problem. (The
-    // one deliberate exception - a GPU-forced sidecar that never reached
-    // ready - is handled separately, once, in `start()`; nothing here needs
-    // to know about it.)
+  /**
+   * Called when the child is gone unasked. `failure` is what the user is told if it is not coming
+   * back; a crash that will be restarted goes straight to 'restarting', since reporting 'error' for
+   * a moment made the UI flash a failure for something already being fixed.
+   */
+  private scheduleRestart(failure: string): void {
+    // Auto-restart is only for a sidecar that was working. A child that dies before ever becoming
+    // ready is a configuration failure: retrying repeats it and races `waitUntilReady`, which
+    // already rejects with the exit detail. (The one exception, the CPU retry, lives in `start()`.)
     if (!this.hasBeenReady) {
       log.warn('sidecar: child died before ever becoming ready - not auto-restarting')
+      this.setState('error', failure)
       return
     }
     if (this.restarts >= MAX_RESTARTS) {
       log.error(`sidecar: exceeded ${MAX_RESTARTS} restart attempts, giving up`)
-      this.setState(
-        'error',
-        `Sidecar crashed ${this.restarts} times; giving up. Check the sidecar command/model path in Settings.`
-      )
+      this.setState('error', `Sidecar crashed ${this.restarts} times; giving up. ${failure}`)
       this.emit('fatal', new Error('Sidecar exceeded max restart attempts'))
       return
     }
     this.restarts += 1
     const backoffMs = 1000 * 2 ** (this.restarts - 1)
     log.warn(`sidecar: restarting attempt ${this.restarts}/${MAX_RESTARTS} in ${backoffMs}ms`)
-    this.setState('restarting', `Restarting sidecar (attempt ${this.restarts}/${MAX_RESTARTS})…`)
+    this.setState('restarting', `Restarting engine (${this.restarts}/${MAX_RESTARTS})…`)
     setTimeout(() => {
       if (this.stopping) return
       void (async () => {
-        const spawned = await this.spawnManaged()
-        if (!spawned) return // setState('error', ...) already called by spawnManaged.
+        if (!this.spawnChild()) return // setState('error', ...) already called by spawnChild.
         try {
           await this.waitUntilReady()
           if (!this.stopping) {
             this.warnIfGpuUnconfirmed()
             this.setState('ready')
+            this.armRestartBudgetReset()
           }
         } catch (err) {
           if (!this.stopping)
@@ -828,59 +438,50 @@ export class Sidecar extends EventEmitter {
   }
 
   /**
-   * Polls until the sidecar is genuinely ready, per the deterministic rule
-   * described on `MARKER_TIMEOUT_MS`/`commandReferencesServeGpuWrapper`:
-   * ready = (our own child process is still alive) AND (HTTP responds) AND
-   * (the effective-backend marker has been observed, when the managed
-   * command references `serve_gpu.py` - which always prints it once an
-   * engine has been created or definitively failed to create).
-   *
-   * The "our own child is alive" check is the fix for the actual bug this
-   * all exists to prevent: previously, a managed sidecar whose child had
-   * already exited (or was never healthy) could still be reported "ready"
-   * because *something else* answered the port's HTTP check - see
-   * `portGuard.ts`'s doc comment for the real incident.
+   * Polls until genuinely ready: our own child is alive, it has reported its port, HTTP answers
+   * there, and the effective-backend marker has been seen. The port comes from the child's own
+   * stdout, so a stranger answering HTTP can never be mistaken for the engine.
    */
   private async waitUntilReady(): Promise<void> {
-    const timeoutMs = this.markerRequired
-      ? Math.max(this.options.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS, MARKER_TIMEOUT_MS)
-      : (this.options.readyTimeoutMs ?? DEFAULT_READY_TIMEOUT_MS)
+    const timeoutMs = this.options.readyTimeoutMs ?? READY_TIMEOUT_MS
     const pollMs = this.options.readyPollIntervalMs ?? DEFAULT_READY_POLL_INTERVAL_MS
     const deadline = Date.now() + timeoutMs
 
     let lastHttpOk = false
     while (Date.now() < deadline) {
       if (this.stopping) return
-      if (this.options.mode === 'managed' && !this.proc) {
+      if (!this.proc) {
         throw new Error(
           `Sidecar process exited before becoming ready${this.lastExitDetail ? ` (${this.lastExitDetail})` : '.'}`
         )
       }
-      lastHttpOk = await this.pingOnce()
-      if (lastHttpOk && (!this.markerRequired || this.effectiveAccelerator !== null)) return
+      const baseUrl = this.getBaseUrl()
+      lastHttpOk = baseUrl !== null && (await this.pingOnce(baseUrl))
+      if (lastHttpOk && this.effectiveAccelerator !== null) return
       await sleep(pollMs)
     }
 
-    if (this.markerRequired && lastHttpOk && this.effectiveAccelerator === null) {
+    const baseUrl = this.getBaseUrl()
+    if (baseUrl === null) {
+      throw new Error(`Sidecar never reported its port within ${timeoutMs}ms.`)
+    }
+    if (lastHttpOk) {
       throw new Error(
-        `Sidecar answered HTTP at ${this.baseUrl} but never printed the BLURT_EFFECTIVE_BACKEND marker within ${MARKER_TIMEOUT_MS}ms - refusing to report ready without confirming which backend it's actually running on.`
+        `Sidecar answered HTTP at ${baseUrl} but never printed the BLURT_EFFECTIVE_BACKEND marker within ${timeoutMs}ms - refusing to report ready without confirming which backend it's actually running on.`
       )
     }
-    throw new Error(`Timed out waiting for the sidecar to respond at ${this.baseUrl}`)
+    throw new Error(`Timed out waiting for the sidecar to respond at ${baseUrl}`)
   }
 
   /**
-   * `GET /v1/models` - confirmed empirically against a real `litert-lm
-   * serve`: it responds 200 within ~1-2s of process start, well before the actual
-   * model is loaded into memory (loading is lazy, on the first
-   * `/v1/chat/completions` request referencing it - so this is a "the HTTP
-   * server is up" check, not a "first inference will be fast" guarantee).
+   * `GET /v1/models`: answers once the server is up, which with serve_gpu.py's eager engine
+   * creation is after the model loads. A liveness check, not a promise that inference is fast.
    */
-  private async pingOnce(): Promise<boolean> {
+  private async pingOnce(baseUrl: string): Promise<boolean> {
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), 2000)
     try {
-      const res = await fetch(`${this.baseUrl}/v1/models`, { signal: controller.signal })
+      const res = await fetch(`${baseUrl}/v1/models`, { signal: controller.signal })
       return res.ok
     } catch {
       return false
@@ -890,14 +491,12 @@ export class Sidecar extends EventEmitter {
   }
 
   /**
-   * Forwards raw stdout as a 'log' event (unchanged behavior), logs each
-   * complete line into main.log (see `logChildLine` - this used to be a
-   * blind spot: --verbose sidecar output never reached main.log at all),
-   * and scans complete lines for `serve_gpu.py`'s `BLURT_EFFECTIVE_BACKEND`
-   * marker - buffered across chunk boundaries since a pipe read can split a
-   * line arbitrarily.
+   * Forwards raw stdout as a 'log' event, logs each complete line to main.log, and scans lines for
+   * the `BLURT_PORT` and `BLURT_EFFECTIVE_BACKEND` markers (buffered across chunks, since a pipe read
+   * can split a line). Markers count only from the live child: a straggler from one that has exited
+   * must not hand its freed port to this one.
    */
-  private handleStdout(chunk: Buffer): void {
+  private handleStdout(chunk: Buffer, child: ChildProcess): void {
     const text = chunk.toString('utf-8')
     this.emit('log', text)
 
@@ -907,6 +506,12 @@ export class Sidecar extends EventEmitter {
     for (const line of lines) {
       this.logChildLine('out', line)
       this.noteGpuCorroboration(line)
+      if (this.proc !== child) continue
+      const port = parsePortLine(line)
+      if (port !== null) {
+        log.info(`sidecar: port=${port}`)
+        this.port = port
+      }
       const accelerator = parseEffectiveBackendLine(line)
       if (accelerator) {
         log.info(`sidecar: effective-backend=${accelerator}`)
@@ -916,13 +521,7 @@ export class Sidecar extends EventEmitter {
     }
   }
 
-  /**
-   * Same treatment as `handleStdout`, minus the marker scan - stderr never
-   * carries the marker, only diagnostics (GPU fallback notices, native stack
-   * traces, etc). Still scanned for GPU-corroboration evidence (see
-   * `noteGpuCorroboration`): the native library's own adapter/backend log
-   * lines are glog-style output, which goes to stderr, not stdout.
-   */
+  /** Like `handleStdout` minus the marker scan (stderr carries diagnostics only), but still scanned for GPU corroboration: the native library's glog output goes to stderr. */
   private handleStderr(chunk: Buffer): void {
     const text = chunk.toString('utf-8')
     this.emit('log', text)
@@ -938,38 +537,23 @@ export class Sidecar extends EventEmitter {
   }
 
   /**
-   * Kills the child when its GPU device has been lost (see
-   * `isDeviceLostLine`), so the ordinary crash-restart path can bring it back
-   * with a fresh one.
-   *
-   * Killing rather than restarting directly is the point: the child dying is
-   * the one event `scheduleRestart` already handles, with its backoff, its
-   * restart budget and its state reporting. A lost device is invisible to it
-   * only because the process stays alive - so the fix is to make the process
-   * die, not to build a second way back.
-   *
-   * Once per child, because a lost device produces a burst of these lines -
-   * the recogniser's and the language model's - and they are all one event.
+   * Kills the child when its GPU device is lost (see `isDeviceLostLine`) so the ordinary
+   * crash-restart path, with its backoff, budget and state reporting, brings it back. Once per
+   * child: a lost device prints a burst of lines that are one event.
    */
   private noteDeviceLoss(line: string): void {
     if (this.deviceLost || this.stopping) return
-    if (this.options.mode !== 'managed') return
     if (!isDeviceLostLine(line)) return
     this.deviceLost = true
     log.error(
       `sidecar: the GPU device was lost - every request from here on would fail, ` +
         `so the sidecar is being restarted (${line.trim()})`
     )
-    this.setState('restarting', 'The GPU stopped responding. Restarting the engine…')
+    this.setState('restarting', 'GPU stopped responding, restarting…')
     this.proc?.kill()
   }
 
-  /**
-   * Records the first GPU-corroboration evidence (see
-   * `parseGpuCorroborationLine`) observed on the current child's output.
-   * Logged once, not per matching line - eager engine creation typically
-   * prints a handful of native log lines, and one confirmation is enough.
-   */
+  /** Records the first GPU-corroboration evidence on the current child's output; logged once, not per line. */
   private noteGpuCorroboration(line: string): void {
     if (this.sawGpuCorroboration) return
     const evidence = parseGpuCorroborationLine(line)
@@ -979,14 +563,9 @@ export class Sidecar extends EventEmitter {
   }
 
   /**
-   * Logs a WARNING - diagnostic only, never changes `effectiveAccelerator`
-   * or any reported state, the marker stays the source of truth for the UI -
-   * if the marker claimed GPU but nothing in the child's stdout/stderr
-   * corroborated it. serve_gpu.py's `BLURT_EFFECTIVE_BACKEND=gpu` only
-   * means engine creation didn't raise (see that file's "Effective-backend
-   * reporting" doc comment), not confirmed GPU execution. This is what turns
-   * that gap into something visible in a real user's main.log, instead of a
-   * silent assumption.
+   * Logs a warning (diagnostic only; the marker stays the source of truth) if the marker claimed
+   * GPU but nothing in the child's output corroborated it, since the marker only means engine
+   * creation did not raise.
    */
   private warnIfGpuUnconfirmed(): void {
     if (this.effectiveAccelerator !== 'gpu' || this.sawGpuCorroboration) return
@@ -999,15 +578,9 @@ export class Sidecar extends EventEmitter {
   }
 
   /**
-   * Writes one complete line of the managed child's stdout/stderr into
-   * main.log as `sidecar-out: ...`/`sidecar-err: ...` (this is the fix for
-   * a real logging blind spot: --verbose child output never reached disk,
-   * only an in-memory 'log' event nothing subscribed to) and keeps it in a
-   * small ring buffer (`lastOutputLines`) so an unexpected spawn
-   * failure/exit can surface the last few lines in its error message
-   * instead of a bare exit code. Blank lines are skipped (pure noise);
-   * long lines are capped (see `MAX_LOGGED_LINE_LENGTH`) so a single
-   * runaway line can't blow up the log.
+   * Writes one complete child output line to main.log as `sidecar-out:`/`sidecar-err:` and keeps it
+   * in a ring buffer (`lastOutputLines`) so an unexpected exit can surface the last few lines.
+   * Blank lines are skipped and long ones capped (`MAX_LOGGED_LINE_LENGTH`).
    */
   private logChildLine(stream: 'out' | 'err', rawLine: string): void {
     const line = rawLine.replace(/\r$/, '')
@@ -1026,9 +599,10 @@ export class Sidecar extends EventEmitter {
     return joined.length > 1000 ? `${joined.slice(0, 1000)}…` : joined
   }
 
-  private setState(state: SidecarState, message?: string): void {
+  private setState(state: SidecarState, message?: string, kind?: SidecarFailureKind): void {
     this.state = state
+    this.lastFailure = state === 'error' && message ? { message, kind } : undefined
     if (state === 'ready') this.hasBeenReady = true
-    this.emit('state', state, message)
+    this.emit('state', state, message, kind)
   }
 }
