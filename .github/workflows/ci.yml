@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           # The electron package needs Node >= 22.12 (electron-vite alone needs a
           # Node with crypto.hash, >= 20.19 / >= 22.12); an older Node fails at
