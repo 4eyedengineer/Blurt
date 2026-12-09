@@ -21,7 +21,9 @@ jobs:
     # macos-14 is GitHub's Apple Silicon image. The arch matters beyond just
     # "it's a Mac": the whole point of this build is arm64, because the
     # engine dependency litert-lm-api ships only a macosx_12_0_arm64 wheel
-    # (see electron-builder.yml's mac: block for the full reasoning).
+    # (and onnxruntime, pinned in venvResolver.ts, only macosx_14_0_arm64 -
+    # hence minimumSystemVersion 14.0). See electron-builder.yml's mac: block
+    # for the full reasoning.
     runs-on: macos-14
 
     steps:
@@ -29,8 +31,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          # Same floor as ci.yml - electron-vite needs a Node with
-          # crypto.hash (>= 20.19 / >= 22.12).
+          # Same floor as ci.yml - the electron package needs Node >= 22.12.
           node-version: '22'
           cache: npm
 

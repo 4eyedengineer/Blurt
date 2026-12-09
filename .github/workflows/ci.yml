@@ -4,6 +4,8 @@ on:
   push:
     branches: [main, master]
   pull_request:
+  # Called by build-windows.yml as its release gate.
+  workflow_call:
 
 jobs:
   check:
@@ -15,9 +17,10 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          # electron-vite needs a Node with crypto.hash (>= 20.19 / >= 22.12);
-          # an older Node fails at "crypto.hash is not a function", which is
-          # not an obvious error message to debug from.
+          # The electron package needs Node >= 22.12 (electron-vite alone needs a
+          # Node with crypto.hash, >= 20.19 / >= 22.12); an older Node fails at
+          # "crypto.hash is not a function", which is not an obvious error
+          # message to debug from.
           node-version: '22'
           cache: npm
 
