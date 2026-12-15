@@ -13,9 +13,22 @@
 }
 
 .status-pill__label {
+  display: flex;
+  gap: 0.3em;
+  min-width: 0;
   white-space: nowrap;
+}
+
+/* The text gives way first: in the narrow sidebar it ellipsizes, and the percentage beside it never does. */
+.status-pill__text {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.status-pill__percent {
+  flex: none;
+  font-variant-numeric: tabular-nums;
 }
 
 .status-pill__dot {

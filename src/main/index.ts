@@ -11,7 +11,6 @@ import { SettingsStore } from './store/settingsStore'
 import { registerBackendIpc } from './ipc/backendIpc'
 import { registerHistoryIpc } from './ipc/historyIpc'
 import { registerSettingsIpc } from './ipc/settingsIpc'
-import { registerModelManagerIpc } from './ipc/modelManagerIpc'
 import { registerPushToTalkIpc } from './ipc/pushToTalkIpc'
 import { registerLogIpc } from './ipc/logIpc'
 import { registerUpdaterIpc } from './ipc/updaterIpc'
@@ -29,7 +28,8 @@ import {
   resolveDevPython,
   venvPathsFor
 } from './runtime/venvResolver'
-import { runFirstRunSetup, SETUP_STEPS } from './runtime/firstRunSetup'
+import { SETUP_STEPS } from './runtime/firstRunSetup'
+import { runSetupUntilDone } from './runtime/setupFlow'
 import { SetupWindow } from './runtime/setupWindow'
 import { lockWebContents } from './windowGuards'
 
@@ -55,8 +55,8 @@ const recognizerManager = new RecognizerManager(app.getPath('userData'))
 /**
  * Ensures the runtime venv exists (win32/darwin only; elsewhere the dev
  * interpreter is used as-is). Returns the interpreter path, or `undefined` if
- * setup failed, in which case the fatal-error screen has already been closed
- * and the caller must quit.
+ * setup failed and the user closed the error screen instead of trying again,
+ * in which case the caller must quit.
  */
 async function ensureRuntime(): Promise<string | undefined> {
   if (!isRuntimeManagedPlatform()) return resolveDevPython(app.getAppPath())
@@ -68,28 +68,8 @@ async function ensureRuntime(): Promise<string | undefined> {
   }
 
   log.info(`runtime: no healthy venv at ${venv.venvDir} - running first-run setup`)
-  const setupWindow = new SetupWindow(SETUP_STEPS)
-
-  try {
-    await runFirstRunSetup(venv, {
-      onStepStart: (id) => void setupWindow.setStepState(id, 'active'),
-      onStepDone: (id) => void setupWindow.setStepState(id, 'done'),
-      onLine: (line) => {
-        log.info(`runtime-setup: ${line}`)
-        void setupWindow.appendLog(line)
-      }
-    })
-    log.info(`runtime: first-run setup complete (${venv.venvDir})`)
-    setupWindow.close()
-    return venv.pythonExe
-  } catch (err) {
-    const message = err instanceof Error ? err.message : String(err)
-    log.error(`runtime: first-run setup failed: ${message}`)
-    await setupWindow.showFatalError(message)
-    // The error screen's only action is closing it; wait for that, then let the caller quit.
-    await new Promise<void>((resolve) => setupWindow.onClosed(resolve))
-    return undefined
-  }
+  const ready = await runSetupUntilDone(venv, new SetupWindow(SETUP_STEPS))
+  return ready ? venv.pythonExe : undefined
 }
 
 function createWindow(): BrowserWindow {
@@ -144,6 +124,9 @@ app.whenReady().then(async () => {
   if (!isPrimaryInstance) return
 
   electronApp.setAppUserModelId('com.blurt.app')
+
+  // Before any download: frees the gigabytes older versions left, or moves a model into place.
+  modelManager.pruneLegacyModels()
 
   // This is also how a shortcut click "reopens" Blurt from the tray.
   app.on('second-instance', showMainWindow)
@@ -231,10 +214,8 @@ app.whenReady().then(async () => {
   registerSettingsIpc(
     settingsStore,
     (accelerator) => applyGlobalShortcut(accelerator, toggleRecordingFromHotkey),
-    () => void controller.rebuild(),
     (pushToTalkSettings) => pushToTalkController?.applySettings(pushToTalkSettings)
   )
-  registerModelManagerIpc(modelManager, () => mainWindow, controller)
   registerLogIpc(app.getPath('userData'))
 
   // Started after the backend so update traffic doesn't compete with engine startup.
@@ -244,17 +225,6 @@ app.whenReady().then(async () => {
   })
   registerUpdaterIpc(updateController, () => mainWindow)
   updateController.start()
-
-  // Retry automatically when the selected model finishes downloading while the backend is in error.
-  modelManager.on('progress', (progress) => {
-    if (
-      progress.state === 'done' &&
-      progress.modelId === settingsStore.get().modelId &&
-      controller.getStatus().state === 'error'
-    ) {
-      void controller.rebuild()
-    }
-  })
 
   void controller.rebuild()
   applyGlobalShortcut(settingsStore.get().hotkey, toggleRecordingFromHotkey)

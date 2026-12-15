@@ -6,10 +6,6 @@ import { log } from '../log'
 import { persist } from './persist'
 import { parseSettingsPatch } from './settingsPatch'
 
-function backendRelevantFieldsChanged(prev: Settings, next: Settings): boolean {
-  return prev.modelId !== next.modelId
-}
-
 function pushToTalkSettingsChanged(prev: Settings, next: Settings): boolean {
   return JSON.stringify(prev.pushToTalk) !== JSON.stringify(next.pushToTalk)
 }
@@ -17,8 +13,6 @@ function pushToTalkSettingsChanged(prev: Settings, next: Settings): boolean {
 export function registerSettingsIpc(
   settingsStore: SettingsStore,
   applyHotkey: (accelerator: string) => boolean,
-  /** Called when an update touches the model, so the backend can be rebuilt. */
-  onBackendSettingsChanged: () => void,
   /** Called when an update touches `pushToTalk`. */
   onPushToTalkSettingsChanged: (settings: PushToTalkSettings) => void
 ): void {
@@ -35,9 +29,6 @@ export function registerSettingsIpc(
     }
     const prev = settingsStore.get()
     const next = persist('settings.update', () => settingsStore.update(clean))
-    if (backendRelevantFieldsChanged(prev, next)) {
-      onBackendSettingsChanged()
-    }
     if (pushToTalkSettingsChanged(prev, next)) {
       onPushToTalkSettingsChanged(next.pushToTalk)
     }

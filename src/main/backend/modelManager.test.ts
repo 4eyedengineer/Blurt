@@ -7,66 +7,60 @@ vi.mock('../log', () => ({
   log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
 }))
 
-// Lets a test make the next `rmSync`/`renameSync` calls fail the way a locked Windows file does.
-const faults = vi.hoisted(() => ({ rm: 0, rename: 0 }))
-vi.mock('fs', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('fs')>()
-  return {
-    ...actual,
-    rmSync: (...args: Parameters<typeof actual.rmSync>) => {
-      if (faults.rm-- > 0) throw new Error('EBUSY: resource busy or locked')
-      return actual.rmSync(...args)
-    },
-    renameSync: (...args: Parameters<typeof actual.renameSync>) => {
-      if (faults.rename-- > 0) throw new Error('EPERM: operation not permitted, rename')
-      return actual.renameSync(...args)
-    }
-  }
-})
-
-import type { HardwareProbeResult } from '../../shared/hardware'
-import type { ModelDownloadProgress } from '../../shared/models'
 import { log } from '../log'
-import { CHILD_STDERR_KEEP_CHARS, ModelManager, tailOfOutput } from './modelManager'
+import { isDiskFullFailure } from './sidecar'
+import {
+  MODEL_ALIAS,
+  MODEL_BYTES,
+  MODEL_REVISION,
+  MODEL_URL,
+  ModelManager,
+  type ModelManagerOptions
+} from './modelManager'
 
-const MODEL = 'gemma-4-e2b' as const
-const roomyMachine: HardwareProbeResult = {
-  totalRamBytes: 64 * 1024 ** 3,
-  freeDiskBytes: 1024 ** 4,
-  gpus: []
-}
+const GB = 1024 ** 3
 
-/** A userData dir and a ModelManager over it, with a probe that finds plenty of room. */
-function setup(probe: () => Promise<HardwareProbeResult> = async () => roomyMachine): {
+/** The test model: `MODEL BYTES` is 11 bytes, so the manager is told to expect exactly that. */
+const TEST_BYTES = 11
+
+/**
+ * A userData dir and a ModelManager over it, expecting a `TEST_BYTES` model on a drive with room
+ * to spare (so no test depends on the machine's disk or serves 2.6 GB).
+ */
+function setup(options: ModelManagerOptions = {}): {
   userData: string
   mm: ModelManager
-  engineFile: (alias?: string) => string
+  engineFile: string
 } {
   const userData = mkdtempSync(join(tmpdir(), 'blurt-modelmanager-'))
   return {
     userData,
-    mm: new ModelManager(userData, probe),
-    engineFile: (alias = 'e2b') =>
-      join(userData, 'litert-lm-home', 'models', alias, 'model.litertlm')
+    mm: new ModelManager(userData, {
+      expectedBytes: TEST_BYTES,
+      freeBytes: async () => Number.MAX_SAFE_INTEGER,
+      ...options
+    }),
+    engineFile: join(userData, 'litert-lm-home', 'models', 'e2b', 'model.litertlm')
   }
 }
 
 /**
- * Stands in for HuggingFace: the repo listing, then the file itself, which
- * honours a Range request. `declaredLength` overrides the Content-Length to
+ * Stands in for HuggingFace: the file, which honours a Range request. `declaredLength` overrides the Content-Length to
  * simulate a body that ends before the server said it would.
  */
 function stubHuggingFace(
   body: string,
   declaredLength?: number
-): { fileRequests: { range: string | null; encoding: string | null }[] } {
+): {
+  fileRequests: { range: string | null; encoding: string | null }[]
+  urls: string[]
+} {
   const fileRequests: { range: string | null; encoding: string | null }[] = []
+  const urls: string[] = []
   vi.stubGlobal(
     'fetch',
     vi.fn(async (url: string, init?: RequestInit) => {
-      if (String(url).includes('/api/models/')) {
-        return new Response(JSON.stringify({ siblings: [{ rfilename: 'm.litertlm' }] }))
-      }
+      urls.push(String(url))
       const headers = new Headers(init?.headers)
       const range = headers.get('range')
       fileRequests.push({ range, encoding: headers.get('accept-encoding') })
@@ -78,183 +72,110 @@ function stubHuggingFace(
       })
     })
   )
-  return { fileRequests }
+  return { fileRequests, urls }
 }
 
 beforeEach(() => {
   vi.clearAllMocks()
-  faults.rm = 0
-  faults.rename = 0
 })
 
 afterEach(() => {
   vi.unstubAllGlobals()
-  vi.useRealTimers()
 })
 
-describe('tailOfOutput', () => {
-  // The bug this exists for: a Python traceback's cause is on its LAST line,
-  // after an identical preamble of runpy/click frames. Keeping the head threw
-  // the cause away and kept the boilerplate, so a real "OSError: [Errno 22]"
-  // reached the user as a wall of frames ending mid-expression.
-  it('keeps the end of a long traceback, where the exception actually is', () => {
-    const traceback =
-      'Traceback (most recent call last):\n' +
-      'x'.repeat(CHILD_STDERR_KEEP_CHARS * 2) +
-      '\nOSError: [Errno 22] Invalid argument'
-    const out = tailOfOutput(traceback)
-    expect(out).toContain('OSError: [Errno 22] Invalid argument')
-    expect(out).not.toContain('Traceback (most recent call last)')
+describe('ModelManager layout', () => {
+  it('keeps the one model where the engine reads it, under the e2b alias', () => {
+    const { userData, mm } = setup()
+
+    expect(MODEL_ALIAS).toBe('e2b')
+    expect(mm.getLitertLmDir()).toBe(join(userData, 'litert-lm-home'))
+    expect(existsSync(join(userData, 'litert-lm-home', 'models'))).toBe(true)
+    expect(mm.isInstalled()).toBe(false)
   })
 
-  it('marks that it dropped something, so a truncated message is not read as the whole output', () => {
-    expect(tailOfOutput('y'.repeat(CHILD_STDERR_KEEP_CHARS + 50))).toMatch(/^\.\.\./)
-  })
+  it('reports installed once the file is there', () => {
+    const { mm, engineFile } = setup()
+    mkdirSync(join(engineFile, '..'), { recursive: true })
+    writeFileSync(engineFile, 'weights')
 
-  it('leaves short output alone, with no ellipsis', () => {
-    expect(tailOfOutput('  boom  ')).toBe('boom')
+    expect(mm.isInstalled()).toBe(true)
   })
 })
 
-describe('ModelManager.download is claimed before its first await', () => {
-  /** A probe that stays pending until `settle` is called - the window the double-click lands in. */
-  function pendingProbe(): {
-    probe: ReturnType<typeof vi.fn>
-    settle: (result: HardwareProbeResult) => void
-    fail: (err: Error) => void
-  } {
-    let settle: (result: HardwareProbeResult) => void = () => {}
-    let fail: (err: Error) => void = () => {}
-    const probe = vi.fn(
-      () =>
-        new Promise<HardwareProbeResult>((resolve, reject) => {
-          settle = resolve
-          fail = reject
-        })
-    )
-    return { probe, settle: (r) => settle(r), fail: (e) => fail(e) }
-  }
-
-  it('shows the in-progress state synchronously, so a second click is refused while the probe runs', async () => {
-    const { probe, fail } = pendingProbe()
-    const { mm } = setup(probe)
-    const states: string[] = []
-    mm.on('progress', (p: ModelDownloadProgress) => states.push(p.state))
-
-    const first = mm.download(MODEL)
-    // No await has happened since the call: the state must already be set.
-    expect(mm.getProgress(MODEL).state).toBe('resolving')
-
-    await mm.download(MODEL) // the double-click
-    expect(probe).toHaveBeenCalledTimes(1)
-
-    fail(new Error('probe gave up'))
-    await first
-    expect(states.filter((s) => s === 'resolving')).toHaveLength(1)
-  })
-
-  it.each(['resolving', 'downloading'] as const)(
-    'refuses to start a second writer while one is %s',
-    async (state) => {
-      const probe = vi.fn(async () => roomyMachine)
-      const { mm } = setup(probe)
-      ;(mm as unknown as { setProgress: (p: ModelDownloadProgress) => void }).setProgress({
-        modelId: MODEL,
-        state,
-        receivedBytes: 10,
-        totalBytes: 100
-      })
-
-      await mm.download(MODEL)
-
-      expect(probe).not.toHaveBeenCalled()
-      expect(mm.getProgress(MODEL).state).toBe(state)
-    }
-  )
-
-  it('ends in an error state, not stuck on "resolving", when the hardware probe fails', async () => {
-    const { probe, fail } = pendingProbe()
-    const { mm } = setup(probe)
-
-    const download = mm.download(MODEL)
-    fail(new Error('probe gave up'))
-    await download
-
-    const progress = mm.getProgress(MODEL)
-    expect(progress.state).toBe('error')
-    expect(progress.error).toContain('probe gave up')
-    // And a retry is allowed, rather than refused as "already running".
-    const again = mm.download(MODEL)
-    expect(mm.getProgress(MODEL).state).toBe('resolving')
-    fail(new Error('still down'))
-    await again
-  })
-
-  it('lets Cancel reach a download that is still probing', async () => {
-    const { probe, settle } = pendingProbe()
-    const { mm } = setup(probe)
-    // The lookup that follows the probe must never reach the network.
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async () => {
-        throw new DOMException('aborted', 'AbortError')
-      })
-    )
-
-    const download = mm.download(MODEL)
-    mm.cancelDownload(MODEL)
-    settle(roomyMachine)
-    await download
-
-    expect(mm.getProgress(MODEL).state).toBe('cancelled')
-  })
-})
-
-describe('ModelManager.download', () => {
+describe('ModelManager.ensureDownloaded', () => {
   it('writes straight to where the engine reads it, leaving no second copy', async () => {
     const { userData, mm, engineFile } = setup()
-    stubHuggingFace('MODEL BYTES')
+    const { urls } = stubHuggingFace('MODEL BYTES')
 
-    await mm.download(MODEL)
+    await mm.ensureDownloaded()
 
-    expect(readFileSync(engineFile(), 'utf8')).toBe('MODEL BYTES')
-    expect(mm.getInstalledModelPath(MODEL)).toBe(engineFile())
-    expect(mm.listInstalled()).toEqual([
-      { modelId: MODEL, filePath: engineFile(), sizeBytes: 'MODEL BYTES'.length }
+    expect(readFileSync(engineFile, 'utf8')).toBe('MODEL BYTES')
+    expect(mm.isInstalled()).toBe(true)
+    // The exact desktop build at the pinned commit, never `main` and never the web/NPU/phone
+    // builds that share the repo.
+    expect(urls).toEqual([
+      'https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/0cf3bf1bda4b23e529296ca85ea8ba97807e027c/gemma-4-E2B-it.litertlm'
     ])
     // No part file, no `userData/models/` copy, nothing but the one file.
     expect(readdirSync(join(userData, 'litert-lm-home', 'models', 'e2b'))).toEqual([
       'model.litertlm'
     ])
     expect(existsSync(join(userData, 'models'))).toBe(false)
-    expect(mm.getProgress(MODEL)).toMatchObject({ state: 'done', totalBytes: 'MODEL BYTES'.length })
   })
 
-  it('reports progress from resolving through to done, landing on the true total', async () => {
+  it('does not touch the network when the model is already there', async () => {
+    const { mm, engineFile } = setup()
+    mkdirSync(join(engineFile, '..'), { recursive: true })
+    writeFileSync(engineFile, 'weights')
+    const fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+
+    await mm.ensureDownloaded()
+
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(readFileSync(engineFile, 'utf8')).toBe('weights')
+  })
+
+  it('reports whole percents, landing on 100 at the true total', async () => {
     const { mm } = setup()
     stubHuggingFace('MODEL BYTES')
-    const seen: ModelDownloadProgress[] = []
-    mm.on('progress', (p: ModelDownloadProgress) => seen.push(p))
+    const percents: number[] = []
 
-    await mm.download(MODEL)
+    await mm.ensureDownloaded((percent) => percents.push(percent))
 
-    expect(seen.map((p) => p.state)).toEqual(['resolving', 'downloading', 'downloading', 'done'])
-    expect(seen[seen.length - 1]).toMatchObject({ receivedBytes: 11, totalBytes: 11 })
+    expect(percents.length).toBeGreaterThan(0)
+    expect(percents[percents.length - 1]).toBe(100)
+    for (const percent of percents) expect(Number.isInteger(percent)).toBe(true)
+    // Never repeats a value, so the status is not rewritten for nothing.
+    expect(new Set(percents).size).toBe(percents.length)
   })
 
-  // The bug this guards: only the recogniser path compared the byte count to
-  // Content-Length, so a connection cut short renamed a truncated file into
+  it('shares one download between callers, and each still hears its progress', async () => {
+    const { mm } = setup()
+    const { fileRequests } = stubHuggingFace('MODEL BYTES')
+    const first: number[] = []
+    const second: number[] = []
+
+    await Promise.all([
+      mm.ensureDownloaded((percent) => first.push(percent)),
+      mm.ensureDownloaded((percent) => second.push(percent))
+    ])
+
+    expect(fileRequests).toHaveLength(1)
+    expect(first[first.length - 1]).toBe(100)
+    expect(second[second.length - 1]).toBe(100)
+  })
+
+  // The bug this guards: a connection cut short renamed a truncated file into
   // place and the model counted as installed - and failed to load every launch.
   it('refuses to install a download that ended early, and says why in the log', async () => {
-    const { mm, engineFile } = setup()
+    const { mm, engineFile } = setup({ expectedBytes: 99_999 })
     stubHuggingFace('SHORT', 99_999)
 
-    await mm.download(MODEL)
+    await expect(mm.ensureDownloaded()).rejects.toThrow(/ended early \(5 of 99999 bytes\)/)
 
-    expect(mm.getProgress(MODEL).state).toBe('error')
-    expect(mm.getProgress(MODEL).error).toMatch(/ended early \(5 of 99999 bytes\)/)
-    expect(mm.getInstalledModelPath(MODEL)).toBeNull()
-    expect(existsSync(engineFile())).toBe(false)
+    expect(mm.isInstalled()).toBe(false)
+    expect(existsSync(engineFile)).toBe(false)
     expect(
       vi
         .mocked(log.error)
@@ -265,228 +186,201 @@ describe('ModelManager.download', () => {
 
   it('resumes a partial download with a Range request instead of starting over', async () => {
     const { mm, engineFile } = setup()
-    mkdirSync(join(engineFile(), '..'), { recursive: true })
-    writeFileSync(`${engineFile()}.part`, 'MODEL ')
+    mkdirSync(join(engineFile, '..'), { recursive: true })
+    writeFileSync(`${engineFile}.part`, 'MODEL ')
     const { fileRequests } = stubHuggingFace('MODEL BYTES')
 
-    await mm.download(MODEL)
+    await mm.ensureDownloaded()
 
     expect(fileRequests).toEqual([{ range: 'bytes=6-', encoding: 'identity' }])
-    expect(readFileSync(engineFile(), 'utf8')).toBe('MODEL BYTES')
-    expect(mm.getProgress(MODEL).state).toBe('done')
+    expect(readFileSync(engineFile, 'utf8')).toBe('MODEL BYTES')
   })
 
-  describe('when the drive fills up', () => {
-    it('says so in one line, and keeps the failure as the detail', async () => {
-      const { mm } = setup()
-      vi.stubGlobal(
-        'fetch',
-        vi.fn(async (url: string) => {
-          if (String(url).includes('/api/models/')) {
-            return new Response(JSON.stringify({ siblings: [{ rfilename: 'm.litertlm' }] }))
-          }
-          throw new Error('ENOSPC: no space left on device, write')
-        })
+  describe('the pinned download', () => {
+    it('is pinned to a commit of the repo, not to main', () => {
+      expect(MODEL_REVISION).toMatch(/^[0-9a-f]{40}$/)
+      expect(MODEL_URL).toBe(
+        'https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/0cf3bf1bda4b23e529296ca85ea8ba97807e027c/gemma-4-E2B-it.litertlm'
       )
-
-      await mm.download(MODEL)
-
-      const progress = mm.getProgress(MODEL)
-      expect(progress.state).toBe('error')
-      expect(progress.error).toBe('Not enough disk space.')
-      expect(progress.detail).toContain('no space left on device')
+      expect(MODEL_URL).not.toContain('/main/')
     })
 
-    it('leaves any other failure as it was, with no detail', async () => {
+    it('expects exactly the bytes that commit serves', () => {
+      expect(MODEL_BYTES).toBe(2_588_147_712)
+    })
+
+    // A different file at the same URL (a swapped commit, a captive portal's page) must not be
+    // installed as the model: it would fail to load on every launch.
+    it('deletes a download of any other size, installs nothing, and says why', async () => {
+      const { mm, engineFile } = setup()
+      stubHuggingFace('NOT THE MODEL AT ALL')
+
+      await expect(mm.ensureDownloaded()).rejects.toThrow('Download is 20 bytes, expected 11')
+
+      expect(mm.isInstalled()).toBe(false)
+      expect(existsSync(engineFile)).toBe(false)
+      expect(existsSync(`${engineFile}.part`)).toBe(false)
+    })
+
+    it('refuses a server that declares another length before reading the body', async () => {
+      const { mm, engineFile } = setup()
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => new Response('x', { headers: { 'content-length': '2588147713' } }))
+      )
+
+      await expect(mm.ensureDownloaded()).rejects.toThrow(/expected 11/)
+
+      expect(existsSync(`${engineFile}.part`)).toBe(false)
+    })
+  })
+
+  describe('free disk space', () => {
+    it('refuses before fetching a byte when the drive cannot hold the model plus 1 GB', async () => {
+      const { mm } = setup({ expectedBytes: 2 * GB, freeBytes: async () => 3 * GB - 1 })
+      const fetchMock = vi.fn()
+      vi.stubGlobal('fetch', fetchMock)
+
+      const failure = mm.ensureDownloaded()
+
+      // Worded so the same detection that reads a mid-write ENOSPC reads this: "Not enough disk space."
+      await expect(failure).rejects.toSatisfy((err: Error) => isDiskFullFailure(err.message))
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(mm.isInstalled()).toBe(false)
+    })
+
+    it('goes ahead with exactly the model plus 1 GB', async () => {
+      const { mm } = setup({ freeBytes: async () => TEST_BYTES + GB })
+      stubHuggingFace('MODEL BYTES')
+
+      await mm.ensureDownloaded()
+
+      expect(mm.isInstalled()).toBe(true)
+    })
+
+    it('needs only what a resumed .part has not already fetched', async () => {
+      const { mm, engineFile } = setup({ freeBytes: async () => 5 + GB })
+      mkdirSync(join(engineFile, '..'), { recursive: true })
+      writeFileSync(`${engineFile}.part`, 'MODEL ')
+      stubHuggingFace('MODEL BYTES')
+
+      await mm.ensureDownloaded()
+
+      expect(readFileSync(engineFile, 'utf8')).toBe('MODEL BYTES')
+    })
+
+    it('asks about the drive the model is stored on', async () => {
+      const freeBytes = vi.fn(async () => Number.MAX_SAFE_INTEGER)
+      const { mm, userData } = setup({ freeBytes })
+      stubHuggingFace('MODEL BYTES')
+
+      await mm.ensureDownloaded()
+
+      expect(freeBytes).toHaveBeenCalledWith(join(userData, 'litert-lm-home', 'models', 'e2b'))
+    })
+
+    it('does not check the drive when the model is already there', async () => {
+      const freeBytes = vi.fn(async () => 0)
+      const { mm, engineFile } = setup({ freeBytes })
+      mkdirSync(join(engineFile, '..'), { recursive: true })
+      writeFileSync(engineFile, 'weights')
+
+      await mm.ensureDownloaded()
+
+      expect(freeBytes).not.toHaveBeenCalled()
+    })
+
+    it('deletes the .part when the drive fills mid-download, so it does not stay full', async () => {
+      const { mm, engineFile } = setup()
+      const stream = new ReadableStream({
+        start(c) {
+          c.error(new Error('ENOSPC: no space left on device, write'))
+        }
+      })
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => new Response(stream, { headers: { 'content-length': '11' } }))
+      )
+
+      await expect(mm.ensureDownloaded()).rejects.toSatisfy((err: Error) =>
+        isDiskFullFailure(err.message)
+      )
+
+      expect(existsSync(`${engineFile}.part`)).toBe(false)
+    })
+  })
+
+  describe("older versions' leftovers", () => {
+    it('clears out the retired models when asked to, and keeps the live one', () => {
+      const userData = mkdtempSync(join(tmpdir(), 'blurt-modelmanager-'))
+      const engineModels = join(userData, 'litert-lm-home', 'models')
+      mkdirSync(join(engineModels, 'e4b'), { recursive: true })
+      writeFileSync(join(engineModels, 'e4b', 'model.litertlm'), 'old')
+      mkdirSync(join(engineModels, 'e2b'), { recursive: true })
+      writeFileSync(join(engineModels, 'e2b', 'model.litertlm'), 'live')
+
+      const mm = new ModelManager(userData)
+      // Nothing is deleted just by creating one: a second instance of the app makes one too.
+      expect(existsSync(join(engineModels, 'e4b'))).toBe(true)
+      mm.pruneLegacyModels()
+
+      expect(existsSync(join(engineModels, 'e4b'))).toBe(false)
+      expect(mm.isInstalled()).toBe(true)
+    })
+
+    it('counts a legacy download of the right size as installed, so nothing is fetched', async () => {
+      const userData = mkdtempSync(join(tmpdir(), 'blurt-modelmanager-'))
+      mkdirSync(join(userData, 'models'), { recursive: true })
+      writeFileSync(join(userData, 'models', 'gemma-4-e2b.litertlm'), 'MODEL BYTES')
+      const fetchMock = vi.fn()
+      vi.stubGlobal('fetch', fetchMock)
+
+      const mm = new ModelManager(userData, { expectedBytes: TEST_BYTES })
+      mm.pruneLegacyModels()
+      await mm.ensureDownloaded()
+
+      expect(mm.isInstalled()).toBe(true)
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(existsSync(join(userData, 'models'))).toBe(false)
+    })
+  })
+
+  describe('when it fails', () => {
+    it('rejects with the cause, so the caller can word it', async () => {
       const { mm } = setup()
       vi.stubGlobal(
         'fetch',
         vi.fn(async () => new Response('nope', { status: 503 }))
       )
 
-      await mm.download(MODEL)
+      await expect(mm.ensureDownloaded()).rejects.toThrow('Download failed (HTTP 503)')
+      expect(mm.isInstalled()).toBe(false)
+    })
 
-      const progress = mm.getProgress(MODEL)
-      expect(progress.error).toBe(
-        'Failed to look up litert-community/gemma-4-E2B-it-litert-lm on HuggingFace (HTTP 503)'
+    it('passes a full drive through unchanged, for the caller to recognise', async () => {
+      const { mm } = setup()
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => {
+          throw new Error('ENOSPC: no space left on device, write')
+        })
       )
-      expect(progress.detail).toBeUndefined()
+
+      await expect(mm.ensureDownloaded()).rejects.toThrow(/no space left on device/)
     })
 
-    it('covers the hardware probe running out of room too (Node ENOSPC)', async () => {
-      const { mm } = setup(async () => {
-        throw new Error('ENOSPC: no space left on device, write')
-      })
+    it('tries again on the next call instead of staying failed', async () => {
+      const { mm, engineFile } = setup()
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => new Response('nope', { status: 503 }))
+      )
+      await expect(mm.ensureDownloaded()).rejects.toThrow()
 
-      await mm.download(MODEL)
+      stubHuggingFace('MODEL BYTES')
+      await mm.ensureDownloaded()
 
-      expect(mm.getProgress(MODEL).error).toBe('Not enough disk space.')
+      expect(readFileSync(engineFile, 'utf8')).toBe('MODEL BYTES')
     })
-  })
-})
-
-describe('ModelManager.remove', () => {
-  /** An installed model with the engine's caches beside it, as a real run leaves it. */
-  function installWithCaches(engineFile: (alias?: string) => string, alias: string): string {
-    const dir = join(engineFile(alias), '..')
-    mkdirSync(dir, { recursive: true })
-    writeFileSync(join(dir, 'model.litertlm'), 'weights')
-    writeFileSync(join(dir, 'model.litertlm.xnnpack_cache_0'), 'cache')
-    writeFileSync(join(dir, 'model.litertlm_mldrift_weight_cache.bin'), 'cache')
-    return dir
-  }
-
-  it("deletes the whole model directory, engine caches included, and no other model's", async () => {
-    const { mm, engineFile } = setup()
-    const e2b = installWithCaches(engineFile, 'e2b')
-    const e4b = installWithCaches(engineFile, 'e4b')
-
-    await mm.remove(MODEL)
-
-    expect(existsSync(e2b)).toBe(false)
-    expect(readdirSync(e4b)).toHaveLength(3)
-    expect(mm.getInstalledModelPath(MODEL)).toBeNull()
-    expect(mm.listInstalled().map((m) => m.modelId)).toEqual(['gemma-4-e4b'])
-    expect(mm.getProgress(MODEL).state).toBe('idle')
-  })
-
-  it('keeps trying while Windows still holds a file, then succeeds', async () => {
-    const { mm, engineFile } = setup()
-    const dir = installWithCaches(engineFile, 'e2b')
-    faults.rm = 2
-
-    await mm.remove(MODEL)
-
-    expect(existsSync(dir)).toBe(false)
-    expect(mm.getProgress(MODEL).state).toBe('idle')
-  })
-
-  it('reports it, rather than claiming a deletion, when the files never come free', async () => {
-    const { mm, engineFile } = setup()
-    const dir = installWithCaches(engineFile, 'e2b')
-    faults.rm = Infinity
-    vi.useFakeTimers()
-
-    const removal = mm.remove(MODEL)
-    await vi.advanceTimersByTimeAsync(4000)
-    await removal
-
-    expect(existsSync(dir)).toBe(true)
-    expect(mm.getProgress(MODEL)).toMatchObject({
-      state: 'error',
-      error: expect.stringMatching(/could not delete/)
-    })
-    expect(
-      vi
-        .mocked(log.error)
-        .mock.calls.map((c) => String(c[0]))
-        .join('\n')
-    ).toMatch(/model: gave up removing .*e2b/)
-  })
-})
-
-/**
- * Upgrading from the old layout: `userData/models/<id>.litertlm` plus the
- * copy `litert-lm import` made under litert-lm-home. Existing users would
- * otherwise keep a stale multi-GB duplicate.
- */
-describe('ModelManager legacy layout cleanup', () => {
-  /** A userData dir already holding a legacy file and/or an engine copy, before the ModelManager exists. */
-  function upgrade(files: { legacy?: string; engine?: string; legacyPart?: string }): {
-    userData: string
-    legacyFile: string
-    engineFile: string
-    mm: ModelManager
-  } {
-    const userData = mkdtempSync(join(tmpdir(), 'blurt-legacy-'))
-    const legacyDir = join(userData, 'models')
-    const engineDir = join(userData, 'litert-lm-home', 'models', 'e2b')
-    const legacyFile = join(legacyDir, 'gemma-4-e2b.litertlm')
-    const engineFile = join(engineDir, 'model.litertlm')
-    mkdirSync(legacyDir, { recursive: true })
-    if (files.legacy !== undefined) writeFileSync(legacyFile, files.legacy)
-    if (files.legacyPart !== undefined) writeFileSync(`${legacyFile}.part`, files.legacyPart)
-    if (files.engine !== undefined) {
-      mkdirSync(engineDir, { recursive: true })
-      writeFileSync(engineFile, files.engine)
-    }
-    return { userData, legacyFile, engineFile, mm: new ModelManager(userData) }
-  }
-
-  const infoLines = (): string =>
-    vi
-      .mocked(log.info)
-      .mock.calls.map((c) => String(c[0]))
-      .join('\n')
-
-  it('deletes the legacy file when the engine already has a copy of the same size', () => {
-    const { legacyFile, engineFile, userData } = upgrade({
-      legacy: 'LEGACY-COPY',
-      engine: 'ENGINE-COPY'
-    })
-
-    expect(existsSync(legacyFile)).toBe(false)
-    expect(readFileSync(engineFile, 'utf8')).toBe('ENGINE-COPY') // the engine's copy is the one kept
-    expect(existsSync(join(userData, 'models'))).toBe(false) // emptied, so removed
-    expect(infoLines()).toMatch(
-      /legacy cleanup: deleted .*gemma-4-e2b\.litertlm, .* is a full copy/
-    )
-  })
-
-  it('moves the legacy file into the engine location when the engine has no copy', () => {
-    const { legacyFile, engineFile, mm } = upgrade({ legacy: 'THE WEIGHTS' })
-
-    expect(existsSync(legacyFile)).toBe(false)
-    expect(readFileSync(engineFile, 'utf8')).toBe('THE WEIGHTS')
-    expect(mm.getInstalledModelPath(MODEL)).toBe(engineFile)
-    expect(infoLines()).toMatch(
-      /legacy cleanup: moved .*gemma-4-e2b\.litertlm to .*model\.litertlm/
-    )
-  })
-
-  it('replaces a truncated engine copy (an import that died on a full disk) with the legacy file', () => {
-    const { legacyFile, engineFile } = upgrade({ legacy: 'THE WEIGHTS', engine: 'THE WE' })
-
-    expect(existsSync(legacyFile)).toBe(false)
-    expect(readFileSync(engineFile, 'utf8')).toBe('THE WEIGHTS')
-  })
-
-  it('removes a leftover legacy .part, and the directory once nothing is left in it', () => {
-    const { legacyFile, userData } = upgrade({ legacyPart: 'half a download' })
-
-    expect(existsSync(`${legacyFile}.part`)).toBe(false)
-    expect(existsSync(join(userData, 'models'))).toBe(false)
-    expect(infoLines()).toMatch(/legacy cleanup: deleted .*\.litertlm\.part/)
-    expect(infoLines()).toMatch(/legacy cleanup: removed empty .*models/)
-  })
-
-  it('leaves a legacy directory alone when something else is in it', () => {
-    const userData = mkdtempSync(join(tmpdir(), 'blurt-legacy-'))
-    mkdirSync(join(userData, 'models'), { recursive: true })
-    writeFileSync(join(userData, 'models', 'notes.txt'), 'not ours')
-
-    new ModelManager(userData)
-
-    expect(readFileSync(join(userData, 'models', 'notes.txt'), 'utf8')).toBe('not ours')
-  })
-
-  it('does nothing, and says nothing, on a fresh install', () => {
-    const { userData } = setup()
-
-    expect(existsSync(join(userData, 'models'))).toBe(false)
-    expect(infoLines()).not.toMatch(/legacy cleanup/)
-  })
-
-  it('logs one error line and carries on when a move fails, so a bad file cannot stop startup', () => {
-    faults.rename = 1
-    const { legacyFile } = upgrade({ legacy: 'THE WEIGHTS' })
-
-    expect(existsSync(legacyFile)).toBe(true) // left for the next launch to retry
-    expect(
-      vi
-        .mocked(log.error)
-        .mock.calls.map((c) => String(c[0]))
-        .join('\n')
-    ).toMatch(/model: legacy cleanup failed: EPERM/)
   })
 })

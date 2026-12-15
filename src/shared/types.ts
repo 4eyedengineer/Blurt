@@ -1,7 +1,5 @@
 import type { TransformMode } from './backend'
 
-export type ModelId = 'gemma-4-e2b' | 'gemma-4-e4b' | 'gemma-4-12b'
-
 /**
  * The backend the engine actually ended up on. Observed, never requested:
  * serve_gpu.py tries the GPU, falls back to CPU itself, and reports the result
@@ -82,7 +80,6 @@ export interface PasteOutcome {
 }
 
 export interface Settings {
-  modelId: ModelId
   autoCopyOnCleanup: boolean
   customVocabulary: string[]
   /** Electron accelerator string, e.g. "Ctrl+Shift+Space". */
@@ -101,7 +98,6 @@ export interface Settings {
 }
 
 export const DEFAULT_SETTINGS: Settings = {
-  modelId: 'gemma-4-e2b',
   autoCopyOnCleanup: false,
   customVocabulary: [],
   hotkey: 'Ctrl+Shift+Space',

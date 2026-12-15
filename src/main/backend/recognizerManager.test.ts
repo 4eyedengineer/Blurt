@@ -9,6 +9,7 @@ vi.mock('../log', () => ({
 
 import { log } from '../log'
 import { RECOGNIZER_APPROX_BYTES, RECOGNIZER_FILES, RecognizerManager } from './recognizerManager'
+import { isDiskFullFailure } from './sidecar'
 
 /**
  * A response body delivered in one chunk, with the content-length the caller
@@ -27,6 +28,9 @@ function bodyResponse(text: string, contentLength = Buffer.byteLength(text)): Re
     headers: { 'content-length': String(contentLength) }
   })
 }
+
+/** A drive with room to spare, so a test does not depend on the machine it runs on. */
+const plentyOfSpace = async (): Promise<number> => Number.MAX_SAFE_INTEGER
 
 describe('RecognizerManager', () => {
   let dir: string
@@ -49,7 +53,7 @@ describe('RecognizerManager', () => {
         url.includes('tokenizer') ? '{"vocab":1}' : url.includes('small.en') ? 'FINAL' : 'LIVE'
       )
     )
-    const manager = new RecognizerManager(dir)
+    const manager = new RecognizerManager(dir, plentyOfSpace)
     expect(manager.isInstalled()).toBe(false)
 
     const paths = await manager.ensureDownloaded()
@@ -61,7 +65,7 @@ describe('RecognizerManager', () => {
   })
 
   it('does not download again when every file is already there', async () => {
-    const manager = new RecognizerManager(dir)
+    const manager = new RecognizerManager(dir, plentyOfSpace)
     for (const name of RECOGNIZER_FILES) writeFileSync(join(manager.getPaths().modelDir, name), 'x')
 
     await manager.ensureDownloaded()
@@ -76,7 +80,7 @@ describe('RecognizerManager', () => {
    */
   it('leaves nothing installed when the body ends early', async () => {
     fetchMock.mockImplementation(async () => bodyResponse('SHORT', 99999))
-    const manager = new RecognizerManager(dir)
+    const manager = new RecognizerManager(dir, plentyOfSpace)
 
     await expect(manager.ensureDownloaded()).rejects.toThrow(/ended early/)
     expect(manager.isInstalled()).toBe(false)
@@ -85,7 +89,7 @@ describe('RecognizerManager', () => {
   })
 
   it('resumes a .part the last attempt left, and finishes with the whole file', async () => {
-    const manager = new RecognizerManager(dir)
+    const manager = new RecognizerManager(dir, plentyOfSpace)
     const modelDir = manager.getPaths().modelDir
     writeFileSync(join(modelDir, 'encoder-model.int8.onnx.part'), 'BYT')
     fetchMock.mockImplementation(async (_url: string, init: RequestInit) =>
@@ -110,7 +114,7 @@ describe('RecognizerManager', () => {
     fetchMock.mockImplementation(async () =>
       ++call === 1 ? bodyResponse('BYTES') : new Response('nope', { status: 404 })
     )
-    const manager = new RecognizerManager(dir)
+    const manager = new RecognizerManager(dir, plentyOfSpace)
 
     await expect(manager.ensureDownloaded()).rejects.toThrow(/404/)
     expect(manager.isInstalled()).toBe(false)
@@ -118,7 +122,7 @@ describe('RecognizerManager', () => {
 
   it('logs a failure as one line naming the cause', async () => {
     fetchMock.mockImplementation(async () => new Response('nope', { status: 500 }))
-    const manager = new RecognizerManager(dir)
+    const manager = new RecognizerManager(dir, plentyOfSpace)
 
     await expect(manager.ensureDownloaded()).rejects.toThrow(/500/)
     expect(
@@ -132,7 +136,7 @@ describe('RecognizerManager', () => {
   /** Two callers (a rebuild and a retry) must share one download, not race on the same .part file. */
   it('shares a single in-flight download between concurrent callers', async () => {
     fetchMock.mockImplementation(async () => bodyResponse('BYTES'))
-    const manager = new RecognizerManager(dir)
+    const manager = new RecognizerManager(dir, plentyOfSpace)
 
     const [a, b] = await Promise.all([manager.ensureDownloaded(), manager.ensureDownloaded()])
 
@@ -147,7 +151,7 @@ describe('RecognizerManager', () => {
     fetchMock.mockImplementation(async (url: string) =>
       bodyResponse(url.includes(RECOGNIZER_FILES[0]) ? firstFile : 'BYTES')
     )
-    const manager = new RecognizerManager(dir)
+    const manager = new RecognizerManager(dir, plentyOfSpace)
     const percents: number[] = []
 
     await manager.ensureDownloaded((percent) => percents.push(percent))
@@ -157,7 +161,7 @@ describe('RecognizerManager', () => {
 
   it('tells every caller sharing a download about its progress, and stops telling them once it ends', async () => {
     fetchMock.mockImplementation(async () => bodyResponse('BYTES'))
-    const manager = new RecognizerManager(dir)
+    const manager = new RecognizerManager(dir, plentyOfSpace)
     const first: number[] = []
     const second: number[] = []
 
@@ -172,12 +176,58 @@ describe('RecognizerManager', () => {
   })
 
   it('does not report progress when nothing needs downloading', async () => {
-    const manager = new RecognizerManager(dir)
+    const manager = new RecognizerManager(dir, plentyOfSpace)
     for (const name of RECOGNIZER_FILES) writeFileSync(join(manager.getPaths().modelDir, name), 'x')
     const onProgress = vi.fn()
 
     await manager.ensureDownloaded(onProgress)
 
     expect(onProgress).not.toHaveBeenCalled()
+  })
+  describe('disk space', () => {
+    it('refuses before fetching anything when the drive cannot hold the set plus a margin', async () => {
+      // Room for the files, but not for the 1 GB left spare.
+      const freeBytes = async (): Promise<number> => RECOGNIZER_APPROX_BYTES + 1024 ** 3 - 1
+      const manager = new RecognizerManager(dir, freeBytes)
+
+      await expect(manager.ensureDownloaded()).rejects.toSatisfy((err: Error) =>
+        isDiskFullFailure(err.message)
+      )
+
+      expect(fetchMock).not.toHaveBeenCalled()
+      expect(manager.isInstalled()).toBe(false)
+    })
+
+    it('goes ahead with exactly enough room', async () => {
+      fetchMock.mockImplementation(async () => bodyResponse('BYTES'))
+      const freeBytes = async (): Promise<number> => RECOGNIZER_APPROX_BYTES + 1024 ** 3
+      const manager = new RecognizerManager(dir, freeBytes)
+
+      await manager.ensureDownloaded()
+
+      expect(manager.isInstalled()).toBe(true)
+    })
+
+    it('does not count what a .part already holds towards what is still to fetch', async () => {
+      const manager = new RecognizerManager(
+        dir,
+        async () => RECOGNIZER_APPROX_BYTES + 1024 ** 3 - 100
+      )
+      writeFileSync(join(dir, 'recognizer', `${RECOGNIZER_FILES[0]}.part`), 'x'.repeat(100))
+      fetchMock.mockImplementation(async () => bodyResponse('BYTES'))
+
+      await manager.ensureDownloaded()
+
+      expect(manager.isInstalled()).toBe(true)
+    })
+
+    it('asks about the drive the recogniser is stored on', async () => {
+      const freeBytes = vi.fn(async () => Number.MAX_SAFE_INTEGER)
+      fetchMock.mockImplementation(async () => bodyResponse('BYTES'))
+
+      await new RecognizerManager(dir, freeBytes).ensureDownloaded()
+
+      expect(freeBytes).toHaveBeenCalledWith(join(dir, 'recognizer'))
+    })
   })
 })

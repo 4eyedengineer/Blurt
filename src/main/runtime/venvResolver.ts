@@ -13,7 +13,7 @@ import { join, posix, win32 } from 'path'
  */
 export function runtimePipSpecs(platform: NodeJS.Platform = process.platform): string[] {
   const onnxRuntime = platform === 'win32' ? 'onnxruntime-directml==1.24.4' : 'onnxruntime==1.24.4'
-  return ['litert-lm==0.14.0', onnxRuntime, 'onnx-asr==0.12.0', 'numpy>=2.0']
+  return ['litert-lm==0.20.1', onnxRuntime, 'onnx-asr==0.12.0', 'numpy>=2.0']
 }
 
 /** Written into the venv once every spec installed cleanly; see isVenvHealthy. */

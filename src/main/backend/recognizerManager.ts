@@ -1,13 +1,13 @@
 import { existsSync, mkdirSync } from 'fs'
 import { join } from 'path'
 import { log } from '../log'
+import { assertFreeSpace, partBytes, type FreeBytesFn } from './diskSpace'
 import { downloadFile } from './downloadFile'
 
 /**
- * The speech recogniser, downloaded and kept separately from the language model. Deliberately not
- * part of `ModelManager`, which is built around `ModelId`, a catalog entry and a VRAM/RAM gate: these
- * are files fetched once and read off disk by `resources/asr.py`, and folding them in would leak a
- * non-LLM artifact into `Settings.modelId` and the model picker.
+ * The speech recogniser, downloaded and kept separately from the language model (`ModelManager`,
+ * which follows this same pattern). These are several files fetched once and read off disk by
+ * `resources/asr.py`, not the one `.litertlm` the engine serves.
  */
 
 /**
@@ -37,13 +37,16 @@ export interface RecognizerPaths {
 
 export class RecognizerManager {
   private readonly dir: string
+  private readonly freeBytes: FreeBytesFn | undefined
   /** In-flight download, so two callers (a rebuild and a retry, say) share one fetch instead of racing on the same .part file. */
   private inFlight: Promise<RecognizerPaths> | null = null
   /** Every caller waiting on `inFlight`, so each still hears its progress. */
   private readonly listeners = new Set<(percent: number) => void>()
 
-  constructor(userDataDir: string) {
+  /** `freeBytes` replaces the real free-space probe; tests only. */
+  constructor(userDataDir: string, freeBytes?: FreeBytesFn) {
     this.dir = join(userDataDir, 'recognizer')
+    this.freeBytes = freeBytes
     mkdirSync(this.dir, { recursive: true })
   }
 
@@ -77,6 +80,14 @@ export class RecognizerManager {
   private async downloadAll(): Promise<RecognizerPaths> {
     log.info(`recognizer: downloading speech recognition model (${RECOGNIZER_FILES.length} files)`)
     try {
+      // Every file is fetched afresh, less whatever `.part` an earlier attempt left to resume.
+      await assertFreeSpace({
+        dir: this.dir,
+        remainingBytes:
+          RECOGNIZER_APPROX_BYTES -
+          partBytes(RECOGNIZER_FILES.map((name) => join(this.dir, `${name}.part`))),
+        freeBytes: this.freeBytes
+      })
       // Largest first, each file renamed into place only once complete, so a mid-way failure
       // cannot leave a partial install that the all-or-nothing isInstalled() would call finished.
       let finishedBytes = 0

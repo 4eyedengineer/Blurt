@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 // backendController pulls in electron transitively (gpuWrapperPath -> app).
 // Nothing under test here touches it - see overlayController.test.ts for the
@@ -113,11 +113,11 @@ vi.mock('./litertBackend', () => {
     gate: undefined as Promise<void> | undefined,
     calls: 0,
     /** What the most recent backend was built with. */
-    lastOptions: undefined as { getBaseUrl: () => string | null } | undefined
+    lastOptions: undefined as { getBaseUrl: () => string | null; modelId: string } | undefined
   }
   return {
     LitertBackend: class {
-      constructor(options: { getBaseUrl: () => string | null }) {
+      constructor(options: { getBaseUrl: () => string | null; modelId: string }) {
         warmup.lastOptions = options
       }
       warmup = vi.fn(async () => {
@@ -129,15 +129,21 @@ vi.mock('./litertBackend', () => {
   }
 })
 
-const { BackendController, describeBackendFailure, describeSidecarFailure } =
-  await import('./backendController')
+const {
+  BackendController,
+  DOWNLOAD_RETRY_STEADY_MS,
+  RECOGNIZER_FAILED_MESSAGE,
+  describeBackendFailure,
+  describeSidecarFailure,
+  downloadRetryDelayMs
+} = await import('./backendController')
 const { LitertBackend } = await import('./litertBackend')
 const warmupProbe = (
   (await import('./litertBackend')) as unknown as {
     __warmup: {
       gate: Promise<void> | undefined
       calls: number
-      lastOptions: { getBaseUrl: () => string | null } | undefined
+      lastOptions: { getBaseUrl: () => string | null; modelId: string } | undefined
     }
   }
 ).__warmup
@@ -171,8 +177,9 @@ const fake = sidecarModule.__fake
  * button says "not now", these say which of three things to do about it.
  */
 describe('describeBackendFailure', () => {
-  it('names the missing model as the problem when none is installed', () => {
-    expect(describeBackendFailure(false)).toBe('No model installed.')
+  it('names the missing model as the problem when none is installed, and says it is being retried', () => {
+    expect(describeBackendFailure(false)).toBe('Model download failed. Retrying…')
+    expect(describeBackendFailure(false)).not.toMatch(/restart/i)
   })
 
   it('says the model failed to load when one is installed but the engine did not come up', () => {
@@ -185,7 +192,11 @@ describe('describeBackendFailure', () => {
    * and someone pasting a stderr tail back in here later.
    */
   it('stays short enough to sit on one line', () => {
-    for (const message of [describeBackendFailure(false), describeBackendFailure(true)]) {
+    for (const message of [
+      describeBackendFailure(false),
+      describeBackendFailure(true),
+      RECOGNIZER_FAILED_MESSAGE
+    ]) {
       expect(message.length).toBeLessThanOrEqual(40)
       expect(message).not.toContain('\n')
     }
@@ -222,23 +233,23 @@ describe('BackendController.rebuild ordering', () => {
     /**
      * Read on every call. `installed: false` makes the recogniser look absent,
      * so the rebuild reports its download; `ensureDownloaded` stands in for the
-     * fetch and receives the controller's progress callback.
+     * fetch and receives the controller's progress callback. `modelInstalled` and
+     * `ensureModel` are the same two for the language model.
      */
     opts: {
       installed?: boolean
       ensureDownloaded?: (onProgress: (percent: number) => void) => Promise<{ modelDir: string }>
+      modelInstalled?: boolean
+      ensureModel?: (onProgress: (percent: number) => void) => Promise<void>
     } = {}
   ): {
     controller: InstanceType<typeof BackendController>
   } {
-    const settingsStore = {
-      get: () => ({
-        modelId: 'gemma-4-e2b',
-        customVocabulary: []
-      })
-    }
+    const settingsStore = { get: () => ({ customVocabulary: [] }) }
     const modelManager = {
-      getInstalledModelPath: () => '/litert-lm/models/e2b/model.litertlm',
+      isInstalled: () => opts.modelInstalled !== false,
+      ensureDownloaded: (onProgress: (percent: number) => void) =>
+        (opts.ensureModel ?? (async () => undefined))(onProgress),
       getLitertLmDir: () => '/litert-lm'
     }
     const recognizerManager = {
@@ -407,19 +418,19 @@ describe('BackendController.rebuild ordering', () => {
       controller.on('status', (status) => messages.push(status.message))
 
       const rebuilding = controller.rebuild()
-      await vi.waitFor(() => expect(controller.getStatus().message).toBe('Getting speech model…'))
+      await vi.waitFor(() => expect(controller.getStatus().message).toBe('Speech model…'))
       report(0)
       report(42)
       expect(controller.getStatus()).toMatchObject({
         state: 'starting',
-        message: 'Getting speech model… 42%'
+        message: 'Speech model… 42%'
       })
 
       finish()
       await vi.waitFor(() => expect(fake.instances).toHaveLength(1))
       // The percentage is not left on screen as the engine starts.
       expect(controller.getStatus().message).toBeUndefined()
-      expect(messages).toContain('Getting speech model… 0%')
+      expect(messages).toContain('Speech model… 0%')
 
       fake.instances[0].releaseStart()
       await rebuilding
@@ -437,25 +448,29 @@ describe('BackendController.rebuild ordering', () => {
     })
 
     it('ignores progress from a rebuild that has since been overtaken', async () => {
-      let report: (percent: number) => void = () => {}
-      let finish: () => void = () => {}
+      const reports: Array<(percent: number) => void> = []
+      const finishes: Array<() => void> = []
       const { controller } = makeController({
         installed: false,
         ensureDownloaded: (onProgress) => {
-          report = onProgress
-          return new Promise((resolve) => (finish = () => resolve({ modelDir: '/recognizer' })))
+          reports.push(onProgress)
+          return new Promise((resolve) => finishes.push(() => resolve({ modelDir: '/recognizer' })))
         }
       })
       const stale = controller.rebuild()
-      await vi.waitFor(() => expect(controller.getStatus().message).toBe('Getting speech model…'))
-      const staleReport = report
+      await vi.waitFor(() => expect(reports).toHaveLength(1))
+      const newer = controller.rebuild() // bumps the generation
+      await vi.waitFor(() => expect(reports).toHaveLength(2))
 
-      await controller.releaseModelFiles() // bumps the generation
-      staleReport(77)
+      reports[0](77)
+      expect(controller.getStatus().message).toBe('Speech model…')
+      reports[1](5)
+      expect(controller.getStatus().message).toBe('Speech model… 5%')
 
-      expect(controller.getStatus().message).toBe('Updating models…')
-      finish()
-      await stale
+      for (const finish of finishes) finish()
+      await Promise.all([stale, newer])
+      expect(controller.getStatus().state).toBe('ready')
+      expect(fake.instances).toHaveLength(1)
     })
 
     it('says the disk is full, and keeps the failure as the detail', async () => {
@@ -490,9 +505,123 @@ describe('BackendController.rebuild ordering', () => {
 
       expect(controller.getStatus()).toEqual({
         state: 'error',
-        message: 'No speech model.',
+        message: 'Speech model download failed. Retrying…',
         detail
       })
+    })
+  })
+
+  /**
+   * The language model (~2.4 GB) downloads the same way, with no step for the
+   * user: there is one model, so there is nothing to choose or start.
+   */
+  describe('while the language model downloads', () => {
+    it('shows its percentage, then drops it once the download is over', async () => {
+      let report: (percent: number) => void = () => {}
+      let finish: () => void = () => {}
+      const { controller } = makeController({
+        modelInstalled: false,
+        ensureModel: (onProgress) => {
+          report = onProgress
+          return new Promise((resolve) => (finish = resolve))
+        }
+      })
+      const messages: Array<string | undefined> = []
+      controller.on('status', (status) => messages.push(status.message))
+
+      const rebuilding = controller.rebuild()
+      await vi.waitFor(() => expect(controller.getStatus().message).toBe('Language model…'))
+      report(0)
+      report(42)
+      expect(controller.getStatus()).toMatchObject({
+        state: 'starting',
+        message: 'Language model… 42%'
+      })
+      // Nothing is spawned until the model is on disk.
+      expect(fake.instances).toHaveLength(0)
+
+      finish()
+      await vi.waitFor(() => expect(fake.instances).toHaveLength(1))
+      expect(controller.getStatus().message).toBeUndefined()
+      expect(messages).toContain('Language model… 0%')
+
+      fake.instances[0].releaseStart()
+      await rebuilding
+      expect(controller.getStatus().state).toBe('ready')
+    })
+
+    it('fetches the speech recogniser first, then the model, each under its own wording', async () => {
+      const { controller } = makeController({ installed: false, modelInstalled: false })
+      const messages: Array<string | undefined> = []
+      controller.on('status', (status) => messages.push(status.message))
+
+      await controller.rebuild()
+
+      expect(messages.indexOf('Speech model…')).toBeGreaterThanOrEqual(0)
+      expect(messages.indexOf('Language model…')).toBeGreaterThan(messages.indexOf('Speech model…'))
+      expect(controller.getStatus().state).toBe('ready')
+    })
+
+    it('says nothing about a download when the model is already there', async () => {
+      const ensureModel = vi.fn(async () => undefined)
+      const { controller } = makeController({ ensureModel })
+      const messages: Array<string | undefined> = []
+      controller.on('status', (status) => messages.push(status.message))
+
+      await controller.rebuild()
+
+      expect(messages.filter((m) => m?.includes('language model'))).toEqual([])
+      expect(controller.getStatus().state).toBe('ready')
+    })
+
+    it('says the disk is full, and keeps the failure as the detail', async () => {
+      const detail = 'ENOSPC: no space left on device, write'
+      const { controller } = makeController({
+        modelInstalled: false,
+        ensureModel: async () => {
+          throw new Error(detail)
+        }
+      })
+
+      await controller.rebuild()
+
+      expect(controller.getStatus()).toEqual({
+        state: 'error',
+        message: 'Not enough disk space.',
+        detail
+      })
+      expect(fake.instances).toHaveLength(0)
+    })
+
+    it('says no model is installed for any other failure, with the cause as the detail', async () => {
+      const detail = 'Failed to look up litert-community/gemma-4-E2B-it-litert-lm (HTTP 503)'
+      const { controller } = makeController({
+        modelInstalled: false,
+        ensureModel: async () => {
+          throw new Error(detail)
+        }
+      })
+
+      await controller.rebuild()
+
+      expect(controller.getStatus()).toEqual({
+        state: 'error',
+        message: 'Model download failed. Retrying…',
+        detail
+      })
+      await expect(controller.getBackend().startSession()).rejects.toThrow(
+        'Model download failed. Retrying…'
+      )
+      expect(fake.instances).toHaveLength(0)
+    })
+
+    it('asks the engine for the e2b alias, on every request and at startup', async () => {
+      const { controller } = makeController()
+
+      await controller.rebuild()
+
+      expect(fake.instances[0].options).toMatchObject({ env: { BLURT_EAGER_MODEL_ID: 'e2b' } })
+      expect(warmupProbe.lastOptions?.modelId).toBe('e2b')
     })
   })
 
@@ -588,101 +717,246 @@ describe('BackendController.rebuild ordering', () => {
       })
     })
   })
-})
-
-describe('BackendController.releaseModelFiles', () => {
-  function makeController(opts: { ensureDownloaded?: () => Promise<{ modelDir: string }> } = {}): {
-    controller: InstanceType<typeof BackendController>
-  } {
-    const settingsStore = {
-      get: () => ({
-        modelId: 'gemma-4-e2b',
-        customVocabulary: []
-      })
+  /**
+   * Blurt is a tray app: closing its window does not restart it, so "Restart to
+   * retry" was a dead end. A failed startup download is retried on its own.
+   */
+  describe('when a startup download fails', () => {
+    const failing = (message: string) => async (): Promise<void> => {
+      throw new Error(message)
     }
-    const modelManager = {
-      getInstalledModelPath: () => '/litert-lm/models/e2b/model.litertlm',
-      getLitertLmDir: () => '/litert-lm'
-    }
-    const recognizerManager = {
-      isInstalled: () => true,
-      ensureDownloaded: opts.ensureDownloaded ?? (async () => ({ modelDir: '/recognizer' }))
-    }
-    return {
-      controller: new BackendController(
-        settingsStore as never,
-        modelManager as never,
-        recognizerManager as never,
-        '/venv/bin/python'
-      )
-    }
-  }
 
-  beforeEach(() => {
-    fake.events.length = 0
-    fake.instances.length = 0
-    fake.autoStart = true
-    fake.exitDelayMs = 15
-    fake.startFailure = undefined
-    fake.startEndsIn = undefined
-    warmupProbe.gate = undefined
-  })
-
-  it('stops the serving sidecar and resolves only once its child has exited', async () => {
-    const { controller } = makeController()
-    await controller.rebuild()
-    fake.events.length = 0
-
-    await controller.releaseModelFiles()
-
-    // `exited` is already in the log when the promise resolves: Windows keeps
-    // the model file until then, not until the kill has been sent.
-    expect(fake.events).toEqual(['stopAndWait:0', 'stop:0', 'exited:0'])
-    expect(controller.getBackend()).not.toBeInstanceOf(LitertBackend)
-    await expect(controller.getBackend().startSession()).rejects.toThrow(/Updating models/)
-    expect(controller.getStatus()).toMatchObject({ state: 'starting', message: 'Updating models…' })
-
-    // And the rebuild the caller owes afterwards brings it back.
-    await controller.rebuild()
-    expect(controller.getStatus().state).toBe('ready')
-    expect(controller.getBackend()).toBeInstanceOf(LitertBackend)
-  })
-
-  it('also stops, and waits for, a sidecar that is still starting, and the rebuild starting it does not go on', async () => {
-    const { controller } = makeController()
-    fake.autoStart = false
-    const rebuilding = controller.rebuild() // sidecar 0 is parked in start(); `this.sidecar` is still null
-    await vi.waitFor(() => expect(fake.instances).toHaveLength(1))
-
-    await controller.releaseModelFiles()
-
-    expect(fake.events).toContain('stopAndWait:0')
-    expect(fake.events).toContain('exited:0')
-
-    // The retired rebuild finishes without promoting its sidecar or claiming ready.
-    await rebuilding
-    expect(fake.instances).toHaveLength(1)
-    expect(fake.instances[0].getState()).toBe('stopped')
-    expect(controller.getBackend()).not.toBeInstanceOf(LitertBackend)
-    expect(controller.getStatus()).toMatchObject({ state: 'starting', message: 'Updating models…' })
-  })
-
-  it('retires a rebuild that has not reached spawn yet, so it cannot start a sidecar over the window', async () => {
-    let finishDownload: () => void = () => {}
-    const ensureDownloaded = vi.fn(async () => {
-      await new Promise<void>((resolve) => (finishDownload = resolve))
-      return { modelDir: '/recognizer' }
+    beforeEach(() => {
+      vi.useFakeTimers()
     })
-    const { controller } = makeController({ ensureDownloaded })
-    const rebuilding = controller.rebuild() // no sidecar of any kind exists yet
-    await vi.waitFor(() => expect(ensureDownloaded).toHaveBeenCalled())
 
-    await controller.releaseModelFiles()
-    finishDownload()
-    await rebuilding
+    afterEach(() => {
+      vi.useRealTimers()
+    })
 
-    expect(fake.instances).toHaveLength(0)
-    expect(controller.getBackend()).not.toBeInstanceOf(LitertBackend)
-    expect(controller.getStatus()).toMatchObject({ state: 'starting', message: 'Updating models…' })
+    it('waits 15s, 30s, 60s, then 5 minutes between tries', () => {
+      expect([1, 2, 3, 4, 5, 6, 50].map(downloadRetryDelayMs)).toEqual([
+        15_000, 30_000, 60_000, 300_000, 300_000, 300_000, 300_000
+      ])
+      expect(DOWNLOAD_RETRY_STEADY_MS).toBe(300_000)
+    })
+
+    it('tries the model again on that schedule, and goes on until it works', async () => {
+      const ensureModel = vi.fn(failing('Download failed (HTTP 503)'))
+      const { controller } = makeController({ modelInstalled: false, ensureModel })
+      await controller.rebuild()
+      expect(ensureModel).toHaveBeenCalledTimes(1)
+      expect(controller.getStatus()).toMatchObject({
+        state: 'error',
+        message: 'Model download failed. Retrying…'
+      })
+
+      const waits = [15_000, 30_000, 60_000, 300_000, 300_000]
+      for (const [i, wait] of waits.entries()) {
+        await vi.advanceTimersByTimeAsync(wait - 1)
+        expect(ensureModel).toHaveBeenCalledTimes(i + 1)
+        await vi.advanceTimersByTimeAsync(1)
+        expect(ensureModel).toHaveBeenCalledTimes(i + 2)
+      }
+      expect(fake.instances).toHaveLength(0)
+
+      // The network is back.
+      ensureModel.mockImplementation(async () => undefined)
+      await vi.advanceTimersByTimeAsync(300_000)
+
+      expect(fake.instances).toHaveLength(1)
+      expect(controller.getStatus().state).toBe('ready')
+      expect(controller.getBackend()).toBeInstanceOf(LitertBackend)
+      // Ready: nothing is left waiting.
+      expect(vi.getTimerCount()).toBe(0)
+    })
+
+    it('shows the download again while it retries, rather than leaving the failure up', async () => {
+      const ensureModel = vi.fn(failing('Download failed (HTTP 503)'))
+      const { controller } = makeController({ modelInstalled: false, ensureModel })
+      const messages: Array<string | undefined> = []
+      await controller.rebuild()
+      controller.on('status', (status) => messages.push(status.message))
+
+      await vi.advanceTimersByTimeAsync(15_000)
+
+      expect(messages).toContain('Language model…')
+    })
+
+    it('retries the speech model too, under its own wording', async () => {
+      const ensureDownloaded = vi.fn<() => Promise<{ modelDir: string }>>(async () => {
+        throw new Error('Download failed (HTTP 503)')
+      })
+      const { controller } = makeController({ installed: false, ensureDownloaded })
+
+      await controller.rebuild()
+      expect(controller.getStatus()).toMatchObject({
+        state: 'error',
+        message: 'Speech model download failed. Retrying…'
+      })
+
+      ensureDownloaded.mockImplementation(async () => ({ modelDir: '/recognizer' }))
+      await vi.advanceTimersByTimeAsync(15_000)
+
+      expect(ensureDownloaded).toHaveBeenCalledTimes(2)
+      expect(controller.getStatus().state).toBe('ready')
+    })
+
+    // The drive filling up is the failure a user can fix, with no restart.
+    it('recovers from a full drive once space is freed, with no restart', async () => {
+      const ensureModel = vi.fn(failing('ENOSPC: not enough free space on the drive'))
+      const { controller } = makeController({ modelInstalled: false, ensureModel })
+
+      await controller.rebuild()
+      expect(controller.getStatus()).toMatchObject({
+        state: 'error',
+        message: 'Not enough disk space.'
+      })
+
+      ensureModel.mockImplementation(async () => undefined)
+      await vi.advanceTimersByTimeAsync(15_000)
+
+      expect(controller.getStatus().state).toBe('ready')
+    })
+
+    it('keeps exactly one retry waiting, however many times it fails', async () => {
+      const ensureModel = vi.fn(failing('Download failed (HTTP 503)'))
+      const { controller } = makeController({ modelInstalled: false, ensureModel })
+
+      await controller.rebuild()
+      expect(vi.getTimerCount()).toBe(1)
+
+      // A rebuild asked for in the meantime replaces it, not adds to it.
+      await controller.rebuild()
+      await controller.rebuild()
+      expect(vi.getTimerCount()).toBe(1)
+
+      await vi.advanceTimersByTimeAsync(15_000)
+      expect(vi.getTimerCount()).toBe(1)
+    })
+
+    it('starts the backoff again from 15s after a rebuild someone asked for', async () => {
+      const ensureModel = vi.fn(failing('Download failed (HTTP 503)'))
+      const { controller } = makeController({ modelInstalled: false, ensureModel })
+      await controller.rebuild()
+      await vi.advanceTimersByTimeAsync(15_000) // fails again: next wait is 30s
+      expect(ensureModel).toHaveBeenCalledTimes(2)
+
+      await controller.rebuild() // a fresh start: fails, and the wait is 15s again
+      expect(ensureModel).toHaveBeenCalledTimes(3)
+      await vi.advanceTimersByTimeAsync(15_000)
+
+      expect(ensureModel).toHaveBeenCalledTimes(4)
+    })
+
+    it('cancels the waiting retry when the app quits, and tries nothing after', async () => {
+      const ensureModel = vi.fn(failing('Download failed (HTTP 503)'))
+      const { controller } = makeController({ modelInstalled: false, ensureModel })
+      await controller.rebuild()
+      expect(vi.getTimerCount()).toBe(1)
+
+      controller.dispose()
+
+      expect(vi.getTimerCount()).toBe(0)
+      await vi.advanceTimersByTimeAsync(600_000)
+      expect(ensureModel).toHaveBeenCalledTimes(1)
+      expect(fake.instances).toHaveLength(0)
+    })
+
+    it('schedules nothing when a download fails after the app began quitting', async () => {
+      let fail: (err: Error) => void = () => {}
+      const ensureModel = vi.fn(() => new Promise<void>((_, reject) => (fail = reject)))
+      const { controller } = makeController({ modelInstalled: false, ensureModel })
+      const rebuilding = controller.rebuild()
+      await vi.waitFor(() => expect(ensureModel).toHaveBeenCalled())
+
+      controller.dispose()
+      fail(new Error('Download failed (HTTP 503)'))
+      await rebuilding
+
+      expect(vi.getTimerCount()).toBe(0)
+      await vi.advanceTimersByTimeAsync(600_000)
+      expect(ensureModel).toHaveBeenCalledTimes(1)
+    })
+
+    it('does not start an engine for a download that finishes after the app began quitting', async () => {
+      let finish: () => void = () => {}
+      const ensureModel = vi.fn(() => new Promise<void>((resolve) => (finish = resolve)))
+      const { controller } = makeController({ modelInstalled: false, ensureModel })
+      const rebuilding = controller.rebuild()
+      await vi.waitFor(() => expect(ensureModel).toHaveBeenCalled())
+
+      controller.dispose()
+      finish()
+      await rebuilding
+
+      expect(fake.instances).toHaveLength(0)
+    })
+
+    it('ignores the failure of a rebuild a newer one overtook', async () => {
+      let failFirst: (err: Error) => void = () => {}
+      const ensureModel = vi
+        .fn<(onProgress: (percent: number) => void) => Promise<void>>()
+        .mockImplementationOnce(() => new Promise<void>((_, reject) => (failFirst = reject)))
+        .mockImplementation(async () => undefined)
+      const { controller } = makeController({ modelInstalled: false, ensureModel })
+
+      const first = controller.rebuild()
+      await vi.waitFor(() => expect(ensureModel).toHaveBeenCalledTimes(1))
+      const second = controller.rebuild() // overtakes it, and succeeds
+      await vi.waitFor(() => expect(fake.instances).toHaveLength(1))
+      failFirst(new Error('Download failed (HTTP 503)'))
+      await first
+      fake.instances[0].releaseStart()
+      await second
+
+      expect(controller.getStatus().state).toBe('ready')
+      expect(vi.getTimerCount()).toBe(0)
+    })
+
+    it('does not retry a sidecar that failed to load the model', async () => {
+      fake.startFailure = { message: 'Sidecar exited unexpectedly (code 1).' }
+      const ensureModel = vi.fn(async () => undefined)
+      const { controller } = makeController({ ensureModel })
+
+      await controller.rebuild()
+
+      expect(controller.getStatus()).toMatchObject({
+        state: 'error',
+        message: 'The model could not be loaded.'
+      })
+      expect(vi.getTimerCount()).toBe(0)
+      await vi.advanceTimersByTimeAsync(600_000)
+      expect(fake.instances).toHaveLength(1)
+      expect(ensureModel).toHaveBeenCalledTimes(1)
+    })
+
+    it('does not retry a missing runtime either', async () => {
+      fake.startFailure = { message: 'python.exe not found', kind: 'missing-runtime' }
+      const { controller } = makeController()
+
+      await controller.rebuild()
+
+      expect(vi.getTimerCount()).toBe(0)
+    })
+
+    it('does not retry a sidecar that crashes after a good start', async () => {
+      const { controller } = makeController()
+      await controller.rebuild()
+
+      fake.instances[0].fail({ message: 'Sidecar crashed 3 times; giving up.' })
+      fake.instances[0].emit('fatal', new Error('Sidecar exceeded max restart attempts'))
+
+      expect(vi.getTimerCount()).toBe(0)
+    })
+
+    it('says nothing is waiting once the download works the first time', async () => {
+      const { controller } = makeController()
+
+      await controller.rebuild()
+
+      expect(controller.getStatus().state).toBe('ready')
+      expect(vi.getTimerCount()).toBe(0)
+    })
   })
 })

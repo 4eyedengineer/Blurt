@@ -143,6 +143,16 @@ describe('isVenvHealthy', () => {
     expect(isVenvHealthy(makeVenv('litert-lm==0.14.0'))).toBe(false)
   })
 
+  /**
+   * The litert-lm bump itself: a venv a previous build provisioned completely, with every package
+   * but the old engine pin, must be re-provisioned so pip installs the new one.
+   */
+  it('is false for a venv fully provisioned with an older litert-lm pin', () => {
+    const previousBuild = runtimeMarkerContents().replace(/^litert-lm==.*$/m, 'litert-lm==0.14.0')
+    expect(previousBuild).not.toBe(runtimeMarkerContents())
+    expect(isVenvHealthy(makeVenv(previousBuild))).toBe(false)
+  })
+
   it('is false for a venv with no marker at all, however complete it looks', () => {
     expect(isVenvHealthy(makeVenv())).toBe(false)
   })

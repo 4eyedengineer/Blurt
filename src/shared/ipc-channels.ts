@@ -30,15 +30,6 @@ export const IPC = {
   hotkey: {
     toggleRecording: 'hotkey:toggle-recording' // main -> renderer event
   },
-  models: {
-    list: 'models:list',
-    download: 'models:download',
-    cancelDownload: 'models:cancel-download',
-    remove: 'models:remove',
-    progress: 'models:progress', // main -> renderer event
-    /** RAM/disk/GPU facts for this machine. */
-    hardware: 'models:hardware'
-  },
   pushToTalk: {
     getStatus: 'push-to-talk:get-status',
     /** Raises the macOS Accessibility prompt, then re-checks and starts the hook if granted. */

@@ -117,7 +117,7 @@ nsis:
   shortcutName: ${productName}
   uninstallDisplayName: ${productName}
   createDesktopShortcut: always
-  # %APPDATA%\blurt (settings.json, history, downloaded model - up to ~6 GB)
+  # %APPDATA%\blurt (settings.json, history, downloaded models - about 3 GB)
   # is deliberately NOT deleted automatically on uninstall.
   # deleteAppDataOnUninstall would do that silently with no prompt, which is
   # backwards for a multi-GB model download - so instead both this directory
@@ -133,7 +133,7 @@ nsis:
 mac:
   # litert-lm-api (the LLM engine Blurt's Python sidecar depends on) has
   # published only a macosx_12_0_arm64 wheel on PyPI, in every release from
-  # 0.12.0 through 0.14.0 - no x86_64, no universal2. A universal or x64
+  # 0.12.0 through 0.20.1 - no x86_64, no universal2. A universal or x64
   # build would install and launch just fine on an Intel Mac (Electron
   # itself doesn't care about this), then fail later, during first-run
   # Python setup, when pip has no matching wheel to install - a worse,

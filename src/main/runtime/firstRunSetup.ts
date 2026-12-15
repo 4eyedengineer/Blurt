@@ -177,39 +177,66 @@ export const SETUP_STEPS: SetupStepDef[] = [
 export interface FirstRunSetupCallbacks {
   onStepStart: (stepId: SetupStepDef['id']) => void
   onStepDone: (stepId: SetupStepDef['id']) => void
+  /** The step that was running when setup threw; the error itself is the rejection. Never called for a step that finished. */
+  onStepFailed: (stepId: SetupStepDef['id']) => void
   onLine: SetupLogFn
 }
 
-/** Runs every step in order, with no per-step skip logic. Only called when `isVenvHealthy` is false. */
+/** Runs one step, reporting its start and how it ended; a failure is reported, then rethrown. */
+async function runStep<T>(
+  id: SetupStepDef['id'],
+  callbacks: FirstRunSetupCallbacks,
+  step: () => T | Promise<T>
+): Promise<T> {
+  callbacks.onStepStart(id)
+  try {
+    const result = await step()
+    callbacks.onStepDone(id)
+    return result
+  } catch (err) {
+    callbacks.onStepFailed(id)
+    throw err
+  }
+}
+
+/**
+ * Runs every step in order, with no per-step skip logic, so it can be run again over what a failed
+ * run left behind (the setup screen's "Try again"). Only called when `isVenvHealthy` is false.
+ */
 export async function runFirstRunSetup(
   venv: VenvPaths,
   callbacks: FirstRunSetupCallbacks
 ): Promise<FoundPython> {
-  callbacks.onStepStart('python')
-  const python = findPython()
-  if (!python) throw new NoPythonFoundError()
-  callbacks.onLine(`Using ${python.exe} (Python ${python.version})`)
-  callbacks.onStepDone('python')
+  const python = await runStep('python', callbacks, () => {
+    const found = findPython()
+    if (!found) throw new NoPythonFoundError()
+    callbacks.onLine(`Using ${found.exe} (Python ${found.version})`)
+    return found
+  })
 
-  callbacks.onStepStart('venv')
-  callbacks.onLine(`Creating virtual environment at ${venv.venvDir}`)
-  await streamSpawn(python.exe, ['-m', 'venv', venv.venvDir], callbacks.onLine)
-  callbacks.onStepDone('venv')
+  await runStep('venv', callbacks, async () => {
+    callbacks.onLine(`Creating virtual environment at ${venv.venvDir}`)
+    await streamSpawn(python.exe, ['-m', 'venv', venv.venvDir], callbacks.onLine)
+  })
 
-  callbacks.onStepStart('litert-lm')
-  callbacks.onLine('Upgrading pip...')
-  await streamSpawn(
-    venv.pythonExe,
-    ['-m', 'pip', 'install', '--quiet', '--upgrade', 'pip'],
-    callbacks.onLine
-  )
-  // One pip call so the resolver sees the whole set and the marker implies they installed together.
-  const specs = runtimePipSpecs()
-  callbacks.onLine(`Installing ${specs.join(', ')}...`)
-  await streamSpawn(venv.pythonExe, ['-m', 'pip', 'install', '--quiet', ...specs], callbacks.onLine)
-  // Written last, only on success: writing it earlier would let a half-installed venv look complete.
-  writeFileSync(join(venv.venvDir, RUNTIME_MARKER_FILENAME), runtimeMarkerContents(), 'utf-8')
-  callbacks.onStepDone('litert-lm')
+  await runStep('litert-lm', callbacks, async () => {
+    callbacks.onLine('Upgrading pip...')
+    await streamSpawn(
+      venv.pythonExe,
+      ['-m', 'pip', 'install', '--quiet', '--upgrade', 'pip'],
+      callbacks.onLine
+    )
+    // One pip call so the resolver sees the whole set and the marker implies they installed together.
+    const specs = runtimePipSpecs()
+    callbacks.onLine(`Installing ${specs.join(', ')}...`)
+    await streamSpawn(
+      venv.pythonExe,
+      ['-m', 'pip', 'install', '--quiet', ...specs],
+      callbacks.onLine
+    )
+    // Written last, only on success: writing it earlier would let a half-installed venv look complete.
+    writeFileSync(join(venv.venvDir, RUNTIME_MARKER_FILENAME), runtimeMarkerContents(), 'utf-8')
+  })
 
   return python
 }
