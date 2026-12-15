@@ -116,8 +116,8 @@ the venv location independently rather than reusing `app.getPath('userData')` di
 paths agreeing on macOS is a coincidence, not a code dependency - don't build tooling that assumes
 it.
 
-Once the setup window closes, open **Settings** and hit Download on a model exactly as on Windows;
-the in-app downloader writes the model straight into `litert-lm-home/models/<alias>/`, same as
+Once the setup window closes, Blurt downloads the speech recogniser and the language model by
+itself, exactly as on Windows; the model goes straight into `litert-lm-home/models/e2b/`, same as
 `ModelManager` does on every platform (see CONTRIBUTING.md's "Model downloads").
 
 ## 4. The two permissions
@@ -185,12 +185,16 @@ this section only covers what's different (the backend Dawn picks) and what's id
 
 ### Same wrapper, different Dawn backend
 
-GPU acceleration goes through **Dawn (WebGPU)**, exactly as on Windows - `resources/serve_gpu.py`
-is not platform-specific code; it's the same file, monkeypatching the same
-`litert_lm_cli.commands.serve_util` function to force the main model onto GPU regardless of the
-model file's `cpu` backend constraint (see WINDOWS.md's "Finding 2"). What differs is which native
-graphics API Dawn compiles down to: **Direct3D 12 on Windows, Metal on macOS.** Nothing in Blurt or
-`serve_gpu.py` picks this - it's decided entirely by which native library shipped in the
+GPU acceleration goes through **Dawn (WebGPU)**, exactly as on Windows - `resources/serve_gpu.py` is
+not platform-specific code; it's the same file, setting the same per-model entry in litert-lm's
+in-memory config (`backend: gpu`, `speculative_decoding: on`) to force the main model onto GPU, with
+the MTP drafter, regardless of the model file's `cpu` backend constraint (see WINDOWS.md's "Finding
+2"). The fallback ladder (GPU with the drafter, GPU without it, then CPU), the
+`.blurt-cache-runtime` marker that purges stale engine caches when the `litert-lm` version changes,
+and the startup guards that warn if the installed version is not the one the patches were written
+for are all platform-neutral too, and described in WINDOWS.md's GPU section. What differs is which
+native graphics API Dawn compiles down to: **Direct3D 12 on Windows, Metal on macOS.** Nothing in
+Blurt or `serve_gpu.py` picks this - it's decided entirely by which native library shipped in the
 `litert-lm-api` wheel for each platform.
 
 The engine is launched the same way on every platform (`Sidecar.spawnChild` in
@@ -221,23 +225,18 @@ nothing about throughput. Both are currently unknown - see "Unverified" below.
 
 WINDOWS.md's "budget at least 4 GB of VRAM" floor doesn't translate to Apple Silicon: GPU and CPU
 share one pool of memory there, so there is no separate VRAM budget to hit in the first place. RAM
-is the only thing that matters, and Blurt's existing RAM check already covers it -
-`requiredRamBytes` (`src/shared/modelRequirements.ts`) is just model size plus 2 GiB of headroom,
-computed identically on every platform. Consistent with this, Blurt never shows a VRAM figure on
-macOS: `probeHardware` (`src/main/hardware/hardwareProbe.ts`) only runs its GPU-enumerating branch
-on `win32`; every other platform, including darwin, gets an empty GPU list, so
-`checkModelRequirements`'s "not enough VRAM" note - which only ever fires when a VRAM figure is
-actually known - never fires on macOS. That's a deliberate "say nothing rather than guess," not a
-missing feature.
+is the only thing that matters. Blurt does not probe RAM, disk or VRAM before running the one
+model (Gemma 4 E2B); if the machine cannot hold it, the engine fails to load and the status pill
+says so, and it never shows a VRAM figure on any platform.
 
 ### How to tell what backend you actually got
 
 The same two places Windows uses, unchanged:
 
-- **Settings.** The "Running on GPU" / "Running on CPU" line
-  (`src/renderer/src/screens/SettingsScreen.tsx`) reads `BackendStatus.effectiveAccelerator`, which
-  is never a guess - it only ever reflects what `serve_gpu.py` actually reported (see below), and
-  shows nothing at all while the sidecar isn't running.
+- **The status pill.** `Ready · GPU` / `Ready · CPU` (`src/renderer/src/components/StatusPill.tsx`)
+  reads `BackendStatus.effectiveAccelerator`, which is never a guess - it only ever reflects what
+  `serve_gpu.py` actually reported (see below), and shows nothing at all while the sidecar isn't
+  running.
 - **`main.log`** (`~/Library/Application Support/Blurt/logs/main.log`). Grep for
   `effective-backend=`:
 
@@ -293,7 +292,7 @@ real Mac - electron-builder cannot cross-build a macOS target from Windows or Li
 **arm64 only, deliberately.** `electron-builder.yml`'s `mac:` block targets `dmg` for `arch:
 arm64` only, because `litert-lm-api` (the engine dependency the app's venv pip-installs on first
 run) has published only a `macosx_12_0_arm64` wheel on PyPI in every release from 0.12.0 through
-0.14.0 - no `x86_64`, no `universal2`. A universal or x64 build would install and launch fine on an
+0.20.1 - no `x86_64`, no `universal2`. A universal or x64 build would install and launch fine on an
 Intel Mac (Electron itself doesn't care), then fail later, during first-run setup, when pip has no
 matching wheel to install - a worse, later, more confusing failure than not offering an Intel build
 at all. `minimumSystemVersion: '14.0'` matches the strictest wheel first-run setup installs:
@@ -425,7 +424,7 @@ anything above on hardware you care about.
       `~/Library/Application Support/Blurt/venv` automatically, the same as a packaged build
 - [ ] Grant Microphone access when prompted; grant Accessibility (System Settings > Privacy &
       Security > Accessibility) if you want push-to-talk or auto-paste - see "The two permissions"
-- [ ] In Settings, download a model - same in-app flow as Windows
+- [ ] First launch downloads the speech recogniser and the model by itself - same as Windows
 - [ ] GPU acceleration via Metal is implemented the same way as Windows' Direct3D 12 path, and the
       Metal code is confirmed compiled into the shipped library - but it has NOT been run on real
       Apple Silicon; see "GPU acceleration" and "Unverified" above before assuming it works

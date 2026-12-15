@@ -39,12 +39,11 @@ several gigabytes, so it is better to find a missing prerequisite first.
     Install one with `brew install python@3.12` or a python.org installer. macOS's built-in
     `/usr/bin/python3` does not count - see [MACOS.md](MACOS.md) for why.
   - If no Python 3.11+ is found, Blurt shows an error instead of guessing.
-- **About 3.5 GB of free disk space** for the smallest model, and more for the larger ones. A model
-  costs its download size on disk plus about a gigabyte of compiled shader cache the engine builds
-  beside it. E2B needs about 3.4 GB, E4B about 4.4 GB, and 12B about 7.1 GB. Blurt checks for space
-  before it starts downloading and tells you if there is not enough room. Those figures cover the
-  Gemma model only; the speech recogniser (roughly 660 MB) and the Python runtime are on top, and
-  are not part of that check.
+- **About 3.4 GB of free disk space** for the Gemma 4 E2B model: its 2.4 GB download plus a
+  gigabyte to spare (the engine also builds about a gigabyte of compiled shader cache beside it).
+  The speech recogniser (roughly 660 MB, with its own gigabyte to spare) and the Python runtime are
+  on top. Blurt checks the free space before it starts each download; if there is not enough it
+  says "Not enough disk space." and tries again every few minutes, so freeing room is all it takes.
 - **A microphone.**
 
 A GPU is optional. On Windows, if your machine has a usable one, Blurt uses it automatically and
@@ -86,16 +85,22 @@ First launch does some one-time setup, the same on both platforms.
    step list and a live log while it creates one and installs the pinned runtime packages into it
    from PyPI: `litert-lm` (the language model engine), `onnxruntime-directml` on Windows or
    `onnxruntime` on macOS, `onnx-asr`, and `numpy`, plus whatever pip pulls in as their
-   dependencies. The exact pins are `runtimePipSpecs` in `src/main/runtime/venvResolver.ts`.
-2. Once that finishes, open the **Settings** tab and download a model. The choices are Gemma 4
-   E2B, E4B, and 12B. E2B is the smallest and fastest and is a good place to start. This is a
-   large download from Hugging Face and takes real time, roughly 2.4 GB for E2B, 3.4 GB for E4B,
-   and 6.1 GB for 12B. Each model's row shows what it will cost on disk and whether your machine
-   can run it.
-3. The first time the engine starts with a model installed, Blurt also downloads the speech
-   recogniser, NVIDIA Parakeet TDT 0.6B (int8 ONNX), from Hugging Face. That is roughly 660 MB, a
-   one-time download, and the status shows "Getting speech model…" with a percentage while it runs. Without it
-   there is no transcription, so dictation does not work until it has finished.
+   dependencies. The exact pins are `runtimePipSpecs` in `src/main/runtime/venvResolver.ts`. If it
+   fails (no Python found, no network for pip), the step that failed turns red and the screen
+   offers **Try again**; closing it quits Blurt.
+2. The first time the engine starts, Blurt downloads the speech recogniser, NVIDIA Parakeet TDT
+   0.6B (int8 ONNX), from Hugging Face. That is roughly 660 MB, a one-time download, and the
+   status shows "Speech model…" with a percentage while it runs. Without it there is no
+   transcription, so dictation does not work until it has finished.
+3. Blurt then downloads the language model that cleans up the text, Gemma 4 E2B, from Hugging
+   Face. There is only one, and nothing to choose or start: it is roughly 2.4 GB, a one-time
+   download of a fixed, checked version of the file, and the status shows "Language model…" with a
+   percentage while it runs. An interrupted download resumes where it stopped.
+
+If a download fails (the network drops, Hugging Face is down, the drive is full, or the connection
+goes quiet for a minute), the status says "Model download failed. Retrying…" and Blurt tries again
+by itself, after 15 seconds, 30 seconds and a minute, then every five minutes. You do not need to
+restart it, and closing the window to the tray does not interrupt that.
 
 Blurt is ready after that. Open **Dictate** and press record, or use push-to-talk from anywhere.
 
@@ -120,9 +125,9 @@ Blurt is ready after that. Open **Dictate** and press record, or use push-to-tal
   style. There is also a copy button and a voice edit box, where you can type an instruction such
   as "replace foo with bar".
 - **Push-to-talk.** Hold a configurable key, Right Ctrl by default, from anywhere in Windows. A
-  small pill appears, and a short tone plays once the microphone is actually live. Opening the
-  audio device takes a second or two, so the tone is your cue that Blurt is really listening
-  rather than just that you pressed the key. Speak, then release the key. The text is cleaned up,
+  small pill appears with a grey dot. Opening the audio device takes a second or two; once the
+  microphone is actually live, a short tone plays and the dot turns red and pulses. That is your
+  cue that Blurt is really listening, rather than just that you pressed the key. Speak, then release the key. The text is cleaned up,
   copied to the clipboard, and pasted into whatever had focus if auto-paste is on. Push-to-talk
   dictations are saved to History like any other. You can change the key or turn off auto-paste in
   Settings. Right Alt is available there but not recommended, because Windows moves focus to the
@@ -135,9 +140,9 @@ Blurt is ready after that. Open **Dictate** and press record, or use push-to-tal
   You can turn this off in Settings if you would rather the close button quit outright.
 - **History** keeps every completed dictation from both the Dictate tab and push-to-talk. It is
   searchable by text, and clicking an entry reopens it.
-- **Settings** is where you choose and download a model, pick a microphone, see whether the engine
-  is running on GPU or CPU, manage custom vocabulary, set the global hotkey, and configure
-  push-to-talk. The GPU or CPU line reports what actually happened rather than offering a choice.
+- **Settings** is where you pick a microphone, manage custom vocabulary, set the global hotkey, and
+  configure push-to-talk. The status pill in the sidebar reports whether the engine ended up on
+  GPU or CPU, which is what actually happened rather than a choice.
 - **Microphone** defaults to whatever Windows calls the default input. Picking a specific one is
   worth doing if you have several, because when a microphone disconnects Windows promotes another
   without asking, and some virtual devices record silence.

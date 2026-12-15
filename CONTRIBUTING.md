@@ -21,14 +21,15 @@ if it is missing). If you installed with `--ignore-scripts`, run `npx install-el
 defaults, on a fresh checkout). It does not install Python for you, but it is not otherwise
 hands-off: `ensureRuntime` in `src/main/index.ts` has no dev-mode exemption, so on Windows and
 macOS a fresh checkout runs the same first-run setup a packaged build does, creating the app's own
-virtualenv and installing the pinned `litert-lm` into it on first launch. On Linux and WSL that
+virtualenv and installing the pinned `litert-lm` into it on first launch (if a step fails, the
+setup screen marks it red and offers Try again; Close quits). On Linux and WSL that
 step is skipped (see `isRuntimeManagedPlatform`) and the engine runs on the interpreter at
 `.runtime/venv/bin/python` in the repo, or on whatever `BLURT_PYTHON` points at. Build that venv
 once with the pinned packages (`runtimePipSpecs` in `src/main/runtime/venvResolver.ts`):
 
 ```sh
 python3.11 -m venv .runtime/venv
-.runtime/venv/bin/pip install litert-lm==0.14.0 onnxruntime==1.24.4 onnx-asr==0.12.0 'numpy>=2.0'
+.runtime/venv/bin/pip install litert-lm==0.20.1 onnxruntime==1.24.4 onnx-asr==0.12.0 'numpy>=2.0'
 ```
 
 If neither interpreter exists the status pill reads "The engine runtime is missing." and the log
@@ -86,6 +87,12 @@ or a live sidecar:
 - push-to-talk's key-map/debounce/controller logic and WSL detection
 - the push-to-talk overlay's phase reducer
 - `wordDiff.test.ts`: the word-diff used for the cleanup reveal
+- the downloads, against stubbed `fetch` and a stubbed free-space probe: `downloadFile.test.ts`
+  (resume, stall timeout, size checks, a full drive), `modelManager.test.ts`, `diskSpace.test.ts`,
+  `legacyModels.test.ts` (temp dirs only), and `backendController.test.ts` (the retry schedule, on
+  fake timers)
+- the first-run setup flow (`setupFlow.test.ts`, with `child_process` mocked in
+  `firstRunSetup.run.test.ts`) and `cleanupContract.test.ts`
 
 ## Project layout
 
@@ -94,13 +101,8 @@ src/
   shared/                  Code shared between main and renderer (types, IPC channel names,
                             the InferenceBackend contract). No Electron/Node/DOM APIs here.
     backend.ts                InferenceBackend interface + wire types + BackendStatus/BackendError
-    types.ts                  Settings (incl. backend/sidecar config), DictationEntry, etc.
-    models.ts                  Model catalog (HF repo per ModelId) + download-progress types
+    types.ts                  Settings, DictationEntry, etc.
     ipc-channels.ts           Centralized IPC channel name constants
-    hardware.ts                Shared GpuInfo/HardwareProbeResult shapes used by hardwareProbe.ts
-                               and the renderer
-    modelRequirements.ts        Pure policy: checks a model's disk/RAM/VRAM needs against a
-                               HardwareProbeResult before a download is allowed to start
     stats.ts                    Word count/duration/WPM calculation, shared by the overlay's
                                history write and the Dictate screen's stats bar
 
@@ -118,15 +120,14 @@ src/
                                clipboard/paste injection - see Push-to-talk overlay below
     paste.ts                   clipboard.writeText + platform-specific Ctrl+V injection
     wsl.ts                      /proc/version-based WSL detection (explains PTT limitations)
-    hardware/
-      hardwareProbe.ts           Probes total RAM, free disk, and (on Windows) per-adapter GPU
-                                 VRAM, so a model can be checked against the machine before it's
-                                 downloaded
     runtime/
       venvResolver.ts           Resolves the packaged app's self-managed Python venv location
       firstRunSetup.ts          Finds Python 3.11+, creates the venv, pip-installs the pinned
                                 runtime packages (litert-lm, ONNX Runtime, onnx-asr, numpy)
-      setupWindow.ts            The first-run setup screen shown while that runs
+      setupWindow.ts            The first-run setup screen shown while that runs: the steps, a log
+                                tail, and on failure the failed step in red with Try again / Close
+      setupFlow.ts              Runs that setup, and re-runs it on Try again until it works or the
+                                user closes the screen (which quits Blurt)
     pushToTalk/
       keyMap.ts                 Key-id <-> uiohook keycode table, debounce predicate (pure)
       uiohookLoader.ts           Defensive `require('uiohook-napi')` - never throws
@@ -136,19 +137,29 @@ src/
       litertWire.ts             Pure request builders + SSE/JSON response parsers + WAV encoder
                                  for the LiteRT-LM sidecar's wire protocol - see below
       litertBackend.ts          InferenceBackend backed by a LiteRT-LM sidecar (HTTP/SSE)
+      cleanupContract.ts        What cleanup may change, checked on every reply; strips filler
+                                sounds before the model (pure, unit-tested)
+      dictationReader.ts        Reads text into its words and numbers, spoken and written forms
+                                alike, for cleanupContract.ts (pure, unit-tested)
       streamThrottle.ts          ThrottledTextEmitter: batches a growing streamed-text callback
                                  down to ~100ms ticks - see "Streaming partials" below
       sidecar.ts                 Spawns/monitors the serve_gpu.py engine process on a port the OS
                                  picks per spawn, health-checks it, restarts with backoff
       gpuWrapperPath.ts           Resolves the absolute path to resources/serve_gpu.py, in dev
                                  and packaged builds alike
-      modelManager.ts            Downloads .litertlm models from HuggingFace, tracks progress
+      modelManager.ts            Downloads the one language model (Gemma 4 E2B, ~2.4 GB) from a
+                                 pinned HuggingFace revision on the first backend start that
+                                 needs it, and refuses any file that is not exactly that size
       downloadFile.ts            The one download loop both managers use: .part + Range resume,
-                                 throttled progress, byte-count check before the rename
+                                 throttled progress, a 60 s stall timeout, byte-count checks
+                                 before the rename
+      diskSpace.ts               Free-space check (fs.statfs) run before a download is started
+      legacyModels.ts            Startup prune of the model files older Blurts left on disk
       recognizerManager.ts       Downloads the Parakeet speech recogniser (~661 MB) from
                                  HuggingFace on the first backend start that needs it
-      backendController.ts       Builds the active InferenceBackend from settings and hot-swaps
-                                 it when backend/model/sidecar settings change
+      backendController.ts       Fetches the recogniser and the model if absent (retrying a failed
+                                 download with backoff), starts the sidecar, and builds the active
+                                 InferenceBackend
     store/
       jsonStore.ts               Tiny generic JSON-file-backed store
       historyStore.ts            Dictation history persisted to userData/history.json
@@ -157,16 +168,15 @@ src/
       backendIpc.ts               Wires the active InferenceBackend <-> ipcMain (re-attaches
                                    listeners across hot-swaps), status + session-error events
       historyIpc.ts               Wires HistoryStore <-> ipcMain
-      settingsIpc.ts               Wires SettingsStore <-> ipcMain (+ re-registers hotkey,
-                                   triggers a backend rebuild on backend-relevant changes)
-      modelManagerIpc.ts           Wires ModelManager (list/download/cancel/remove) <-> ipcMain
+      settingsIpc.ts               Wires SettingsStore <-> ipcMain (+ re-registers hotkey and
+                                   push-to-talk when those settings change)
       pushToTalkIpc.ts             Exposes PushToTalkStatus (available/reason/isWSL/xdotool) to Settings
       logIpc.ts                    Wires renderer error logging and the Settings "Open logs
                                    folder" button to log.ts
 
   preload/                  contextBridge boundary
     index.ts                  Exposes a typed `window.api` (dictation / history / settings /
-                               hotkey / models / pushToTalk / overlay)
+                               hotkey / pushToTalk / overlay)
     index.d.ts                 Global Window typing for `window.api`
 
   renderer/                 The React app
@@ -182,8 +192,6 @@ src/
         useAudioCapture.ts       Mic capture: AudioWorklet 16kHz PCM16 only, fails visibly if unavailable
         useDictationSession.ts   Orchestrates record -> cleanup -> transform -> history lifecycle
         useBackendStatus.ts      Subscribes to the header status pill's backend state
-        useModelManager.ts       Drives the Settings screen's model download UI
-        useHardwareInfo.ts       Fetches RAM/disk/GPU facts once per Settings screen visit
       screens/                 DictateScreen, HistoryScreen, SettingsScreen
       components/              RecordButton, TransformBar, StatsBar, VoiceEditBar, Sidebar,
                                StatusPill, Toggle, Icons, MicLevelMeter, DiffReveal (word-diff
@@ -225,10 +233,10 @@ This interface only ever runs in the **main process**. The renderer never touche
 goes through the typed IPC bridge in `src/preload/index.ts` (`window.api.dictation.*`), which is
 wired to the concrete backend instance in `src/main/ipc/backendIpc.ts`.
 
-`LitertBackend` (`src/main/backend/litertBackend.ts`) is the only implementation, built and
-(re)constructed by `BackendController` (`src/main/backend/backendController.ts`) whenever
-model settings change (see "The real backend: LiteRT-LM" below). If it fails to start (missing
-runtime, model not downloaded, sidecar crashed past its restart budget, ...),
+`LitertBackend` (`src/main/backend/litertBackend.ts`) is the only implementation, built by
+`BackendController` (`src/main/backend/backendController.ts`) at startup (see "The real backend:
+LiteRT-LM" below). If it fails to start (missing runtime, a model download that failed, sidecar
+crashed past its restart budget, ...),
 `BackendController` swaps in `UnavailableBackend` (defined alongside it). Every method rejects with
 a clear message rather than silently degrading to fake output, so the status pill and any
 in-flight call both surface the failure honestly.
@@ -304,19 +312,18 @@ re-implementing an FFI binding.
 ### Architecture
 
 ```
-Settings (modelId)
-        |
-        v
 BackendController (src/main/backend/backendController.ts)
-  - reads settings, builds/rebuilds LitertBackend (or UnavailableBackend on failure)
-  - owns the current Sidecar + LitertBackend, hot-swaps on settings changes
-  - exposes getStatus()/'status' events -> header status pill
+  - fetches the speech recogniser and the language model if absent (reported as a 'starting'
+    status with a percentage), then builds LitertBackend (or UnavailableBackend on failure)
+  - retries a failed download on its own (15 s, 30 s, 60 s, then every 5 min)
+  - owns the current Sidecar + LitertBackend
+  - exposes getStatus()/'status' events -> sidebar status pill
         |
         v
 Sidecar (src/main/backend/sidecar.ts)          ModelManager (src/main/backend/modelManager.ts)
-  - spawns `python serve_gpu.py serve --port 0`    - resolves + downloads .litertlm files from
-    directly (argv, no shell); the child reports     HuggingFace, tracks progress, lists installed
-    its port as `BLURT_PORT=<n>`                     models
+  - spawns `python serve_gpu.py serve --port 0`    - downloads the one .litertlm file (Gemma 4
+    directly (argv, no shell); the child reports     E2B) from a pinned HuggingFace revision,
+    its port as `BLURT_PORT=<n>`                     resuming a partial download
   - polls GET /v1/models until ready, restarts
     the process with backoff on crash
         |
@@ -325,7 +332,9 @@ LitertBackend (src/main/backend/litertBackend.ts)
   - accumulates PCM16 audio per session, periodically re-transcribes a bounded trailing WINDOW of
     it (partial transcripts, stitched against earlier windows) and re-transcribes the whole buffer
     once on endSession (final transcript)
-  - cleanup/transform/voiceEdit as chat-completions prompts
+  - cleanup/transform/voiceEdit as chat-completions prompts; a cleanup reply that is not a
+    plausible cleanup of its input (the model answered a dictated question instead) is replaced
+    by that input, per chunk - see the `cleanup` bullet below
   - all wire-format assumptions isolated in:
 litertWire.ts (pure, unit-tested)
   - request builders: buildTranscriptionRequest / buildCleanupRequest / buildTransformRequest /
@@ -344,7 +353,9 @@ file needs to change. `src/main/backend/litertWire.test.ts` covers it with unit 
 
 ### What it assumes about the sidecar
 
-Verified against a real `litert-lm` 0.14.0 pip install and a real Gemma 4 E2B model:
+Verified against a real `litert-lm` 0.14.0 pip install and a real Gemma 4 E2B model (the runtime is
+pinned at 0.20.1 now; streamed chat completions and the `/blurt/transcribe` route were re-checked
+on it):
 
 - `POST /v1/chat/completions`, OpenAI-compatible, `stream: true` giving SSE
   (`text/event-stream`) `chat.completion.chunk`-shaped events, terminated by a `data: [DONE]`
@@ -357,9 +368,10 @@ Verified against a real `litert-lm` 0.14.0 pip install and a real Gemma 4 E2B mo
   sample rate works; no client-side resampling needed). Headerless raw PCM16 silently returns
   `content: null` (HTTP 200, no error) rather than failing loudly, which is why `pcm16ToWavBuffer`
   always emits a proper WAV header.
-- `GET /v1/models` is used purely as a "is the server up yet" health check. It responds within
-  ~1-2s of process start, well before the model is actually loaded into memory (loading is lazy, on
-  the first real inference request; see `buildWarmupRequest` below).
+- `GET /v1/models` is used purely as a "is the server up yet" health check. The socket listens
+  within ~1-2s of process start, and `serve_gpu.py` then loads the engine eagerly (Blurt always sets
+  `BLURT_EAGER_MODEL_ID`), so the model is in memory by the time the sidecar reports ready; polls
+  made before that wait on the load rather than failing.
 - No `usage`/token-count field appears in any response, streamed or not.
 - The reference server (`http.server.HTTPServer`, not `ThreadingHTTPServer`) is single-threaded: a
   second concurrent request blocks on the TCP accept until the first fully completes.
@@ -367,15 +379,15 @@ Verified against a real `litert-lm` 0.14.0 pip install and a real Gemma 4 E2B mo
   reason rather than assuming the sidecar can service overlapping calls.
 - Model selection is per-request via the JSON body's `"model"` field, but that field must be the
   **alias** the model's directory is named after, `$LITERT_LM_DIR/models/<alias>/model.litertlm`
-  (see `ModelCatalogEntry.alias` in `src/shared/models.ts`), not this app's own `ModelId` (e.g.
-  `"gemma-4-e2b"`). `serve` itself takes no model-selection flag at all; `BackendController`
-  resolves the alias, and `ModelManager` downloads the model straight to that path.
-- `buildWarmupRequest` (`litertWire.ts`) builds a minimal throwaway completion used to force the
-  lazy model load to happen right after the sidecar comes up (`LitertBackend.warmup()`, fired by
-  `BackendController` once the sidecar is ready) instead of on the user's first real utterance. The
-  warmup request includes a tiny (~0.3s) silent `input_audio` part alongside its text part, not
-  just text: the audio submodel appears to load lazily and separately from the text backbone, so a
-  text-only warmup left it cold for the user's first real dictation.
+  (`MODEL_ALIAS` in `src/main/backend/modelManager.ts`, always `"e2b"`). `serve` itself takes no
+  model-selection flag at all; `BackendController` passes the alias, and `ModelManager` downloads
+  the model straight to that path.
+- `LitertBackend.warmup()` (fired by `BackendController` once the sidecar is ready) pays the
+  remaining cold starts ahead of the user's first dictation: it transcribes a moment of silence
+  through `/blurt/transcribe` to load the speech recogniser (~5 s on an RTX 3060), then sends
+  `buildWarmupRequest` (`litertWire.ts`), a one-word text-only completion, to warm the first chat
+  request. Nothing sends audio to the language model any more, so there is no audio submodel to
+  warm; the engine itself is already loaded (see above).
 
 ### Session lifecycle mapping
 
@@ -399,24 +411,36 @@ Verified against a real `litert-lm` 0.14.0 pip install and a real Gemma 4 E2B mo
   one request while the buffer fits in `FINAL_PASS_SEGMENT_MS` (60s) and successive stitched
   segments beyond it. It is not one request at any size, because self-attention is quadratic in
   audio length and a real 19m34s dictation did not slow down, it crashed DirectML outright.
-- `cleanup` sends a system prompt instructing the model to strip filler words
-  (um/uh/like/you know), collapse self-corrections/repeated false starts, and fix
-  punctuation/capitalization while preserving meaning, plus a custom-vocabulary hint built from
-  `settings.customVocabulary`. Output is expected to be the cleaned text only. Note that this is
-  the _only_ place custom vocabulary has any effect: the recogniser is handed a WAV and nothing
-  else, so those words cannot bias what is heard, only how it is spelled afterwards. Text longer
-  than `MAX_CLEANUP_CHARS` (`src/main/backend/textChunker.ts`) is split at sentence boundaries and
-  cleaned a chunk at a time, because the model's 4096-token context holds the prompt, the text and
-  the reply together — a 19041-character dictation sent as one request was rejected outright and
-  cleaned to nothing. Splitting is sound here because every decision cleanup makes is local to the
-  Before any of that, an adjacent repeated _phrase_ (`pre existing pre existing`) is collapsed in code
-  (`src/main/backend/repeatedPhrases.ts`) rather than left to the model, which turned that real
-  dictation into `fix the existing test issues` and kept doing so through two prompt rewordings.
-  Single-word repeats stay with the model, which handles them and where legitimate doubles (`that
-that`) exist. The prompt also tells the model that nonsense stays as written: measured on real
-  dictations, it had been turning recogniser noise into confident words (`two GGPPP users` became
-  `two thousand users`) and swapping words it understood perfectly well (`such that` to `so that`).
-  sentence it is in.
+- `cleanup` first removes filler sounds (um, uh, erm) in code (`stripFillerSounds`), then sends a
+  system prompt asking the model to remove words repeated by accident, write numbers as digits and
+  change nothing else, plus a custom-vocabulary hint built from `settings.customVocabulary`. That
+  hint is the _only_ place custom vocabulary has any effect: the recogniser is handed a WAV and
+  nothing else, so those words cannot bias what is heard, only how it is spelled afterwards. Text
+  longer than `MAX_CLEANUP_CHARS` (`src/main/backend/textChunker.ts`) is split at sentence
+  boundaries and cleaned a chunk at a time, because the model's 4096-token context holds the
+  prompt, the text and the reply together: a 19041-character dictation sent as one request was
+  rejected outright and cleaned to nothing.
+  **Cleanup keeps what was said.** Every reply is held to one contract in code
+  (`holdToContract` in `cleanupContract.ts`) instead of trusting the prompt. Cleanup may remove
+  filler sounds and a copy that immediately repeats the words before it within a sentence, change
+  punctuation, capitals and spacing ("e mail" -> "email"), write a number in digits, and put a
+  custom-vocabulary term in place of what was heard when it resembles it. Every other word and
+  number must survive, in the order said. Both sides are read the same way (`dictationReader.ts`),
+  so "twenty eight" and "28", or "five dollars" and "$5", read alike, and "two" and "3" do not.
+  The reply is lined up with the input by its words,
+  passage by passage (a passage is a sentence, or several where the model merged or split them),
+  and each passage that breaks the contract is put back as transcribed. That one general rule
+  covers every way the model has changed what was said: answering a dictated question ("I cannot
+  web search for information."), writing a requested poem, deleting an aside, resolving a
+  self-correction, "fixing" grammar, guessing at a misheard word, inventing a version number, and mangling a stumbled phrase
+  (`pre existing pre existing` became `existing`). Rules written for the cases that happened to go
+  wrong would cover only those; do not add them. Self-corrections ("Mark, no wait, Sarah") are kept
+  as said, because choosing the meant version is a guess. A refusal logs one line (counts and
+  lengths, never the text), and the final streamed text matches what is returned. Only `cleanup` is
+  held to the contract: `transform` and `voiceEdit` exist to rewrite.
+  Measured by replaying a real user's 388 stored dictations through the 0.20.1 model: the model
+  broke the contract somewhere in 37 of 391 chunks (57 places), and every final text keeps it. If you
+  change the cleanup prompt, replay real history and compare.
 - `transform` sends a mode-specific prompt (Key Points / Formal / Short / Long).
 - `voiceEdit` sends the text + the spoken/typed command and expects only the edited text back.
 - All four strip a defensive `stripModelPreamble()` pass over the response. It removes
@@ -460,8 +484,8 @@ There is no accelerator setting. The sidecar always runs `resources/serve_gpu.py
 puts the model on the GPU when the machine has a usable one and drops to CPU by itself when it
 doesn't (see `Accelerator` in `src/shared/types.ts` and `serve_gpu.py`'s own doc comment for the
 full mechanism). `sidecar.ts` parses an `BLURT_EFFECTIVE_BACKEND=gpu`/`=cpu` marker line the
-wrapper prints once it knows which backend it actually got, and that's the only thing Settings and
-the status pill ever display (`BackendStatus.effectiveAccelerator`), never the requested
+wrapper prints once it knows which backend it actually got, and that's the only thing the
+status pill ever displays (`BackendStatus.effectiveAccelerator`), never the requested
 accelerator, since that could be wrong. If a GPU-forced sidecar dies before ever becoming ready,
 `Sidecar.start()` retries exactly once with `LITERT_LM_SERVE_BACKEND=cpu` forced in its environment
 rather than leaving the app permanently broken on a machine with a broken GPU stack. See
@@ -470,46 +494,75 @@ and how the wrapper forces the backend in the first place.
 
 ### What controls it
 
-One setting: `Settings.modelId` (`'gemma-4-e2b' | 'gemma-4-e4b' | 'gemma-4-12b'`, see
-`src/shared/types.ts`), which model `ModelManager` downloads and the engine loads. Changing it
-rebuilds the backend. There is no command, URL or port to configure: Blurt always spawns its own
-engine, directly, on a port the OS picks. An old `settings.json` that still carries a `sidecar`
-section loads fine and the section is ignored. On Linux/WSL dev builds, `BLURT_PYTHON` picks the
-interpreter instead of `.runtime/venv/bin/python`.
+Nothing in Settings touches the engine. There is one model (Gemma 4 E2B), so there is no model
+to pick, and no command, URL or port to configure: Blurt always spawns its own engine, directly,
+on a port the OS picks. An old `settings.json` that still carries a `sidecar` section or a
+`modelId` loads fine and the extra keys are ignored (and dropped on the next write). On Linux/WSL
+dev builds, `BLURT_PYTHON` picks the interpreter instead of `.runtime/venv/bin/python`.
 
 ### Model downloads
 
-`ModelManager` (`src/main/backend/modelManager.ts`) downloads from the **ungated**
-`litert-community/*` HuggingFace mirrors (Apache-2.0, no HF account/token needed):
+`ModelManager` (`src/main/backend/modelManager.ts`) downloads the one model, Gemma 4 E2B (~2.4
+GiB, sidecar alias `e2b`), from the **ungated** `litert-community/gemma-4-E2B-it-litert-lm`
+HuggingFace mirror (Apache-2.0, no HF account/token needed). It does so the way
+`RecognizerManager` fetches the speech recogniser: `BackendController.rebuild` calls
+`ensureDownloaded` on every start, which is a file-exists check once the model is there and a
+download (reported as a "Language model… N%" status) on a fresh install. There is nothing for the
+user to start, cancel, or delete.
 
-| Model       | HF repo                                     | Sidecar alias | ~Size    |
-| ----------- | ------------------------------------------- | ------------- | -------- |
-| Gemma 4 E2B | `litert-community/gemma-4-E2B-it-litert-lm` | `e2b`         | ~2.4 GiB |
-| Gemma 4 E4B | `litert-community/gemma-4-E4B-it-litert-lm` | `e4b`         | ~3.4 GiB |
-| Gemma 4 12B | `litert-community/gemma-4-12B-it-litert-lm` | `12b`         | ~6.1 GiB |
+**The URL is pinned, not resolved.** `MODEL_URL` names the file and a commit of the repo
+(`resolve/<MODEL_REVISION>/gemma-4-E2B-it.litertlm`), so a re-upload to `main` cannot change what
+new installs run, and nothing looks the filename up through the HuggingFace API. The file is stored
+as `<userData>/litert-lm-home/models/<alias>/model.litertlm`, exactly where `litert-lm import`
+would have copied it, so the engine reads the download in place and "installed" is an existence
+check. Instead of hashing 2.6 GB at runtime, the download must be exactly `MODEL_BYTES`
+(2,588,147,712) long: a server that declares another length is refused before the body is read, and
+a file that ends up another size is deleted rather than renamed into place. To move to a newer
+build, change `MODEL_REVISION` and `MODEL_BYTES` together (the sha256 of the pinned file is in the
+comment on `MODEL_REVISION`).
 
-The actual `.litertlm` filename inside each repo is **resolved at download time** via
-`https://huggingface.co/api/models/<repo>` rather than hardcoded, then downloaded from that repo's
-`resolve/main/<filename>` URL and stored locally as
-`<userData>/litert-lm-home/models/<alias>/model.litertlm` - exactly where `litert-lm import` would
-copy it, in a `LITERT_LM_DIR` sandbox entirely separate from your real `~/.litert-lm`. So there is
-one copy, it is servable the moment it lands, and "is this installed" is a plain file-exists check,
-not a separate manifest. Downloads go through one helper shared with the speech recogniser
-(`downloadFile.ts`): bytes stream to a `.part` file that is `rename()`d into place only once the
-byte count matches the response's Content-Length (a short download is an error and keeps its
-`.part`); if a `.part` already exists, the next attempt resumes via an HTTP `Range` request
-(falling back to a clean restart if the server doesn't honor it). Progress (bytes received/total,
-state) is pushed to the Settings screen over IPC as it downloads. The engine's own shader and
-weight caches land in the same `<alias>/` directory, which is why Delete removes the whole
-directory rather than just the model file.
+**Disk space** (`diskSpace.ts`). Before anything is fetched, each download checks the free space of
+the destination volume with `fs.statfs`: what is still to fetch (the total less any `.part` already
+on disk) plus a 1 GB margin. If it is not there the download fails at once with an `ENOSPC` error,
+which `isDiskFullFailure` recognises, so the status reads "Not enough disk space." If the drive
+fills mid-write anyway, `downloadFile` deletes the `.part`, so a full disk does not stay full.
+
+**Downloads** go through one helper shared with the speech recogniser (`downloadFile.ts`): bytes
+stream to a `.part` file that is `rename()`d into place only once the byte count matches the
+response's Content-Length (a short download is an error and keeps its `.part`); if a `.part`
+already exists, the next attempt resumes via an HTTP `Range` request (falling back to a clean
+restart if the server doesn't honor it). A connection that sends no bytes for 60 s (or never
+answers) is abandoned with a "Download stalled" error, keeping the `.part` to resume. The engine's
+own shader and weight caches land in the same `<alias>/` directory beside the model.
+
+**A failed download retries itself.** Blurt is a tray app: closing the window does not restart it,
+so a failure that said "restart to retry" was a dead end. `BackendController` schedules a retry
+after any failed recogniser or model download (a full drive included, so freeing space recovers
+without a restart): after 15 s, 30 s and 60 s, then every 5 minutes. Exactly one retry is pending
+at a time; a new `rebuild()` replaces it, a rebuild that was overtaken never schedules one, and
+`dispose()` cancels it. The status meanwhile reads "Model download failed. Retrying…" (or "Speech
+model download failed. Retrying…", or "Not enough disk space." for a full drive) with the cause as
+the pill's hover text. A sidecar that fails to _load_ the model is not retried this way: the same
+files would fail the same way, and that keeps its own status and restart budget.
+
+**Leftovers from older versions** (`legacyModels.ts`, run when `ModelManager` is created). Blurt
+used to offer Gemma 4 E4B and 12B beside E2B, and up to 1.4.7 kept each download at
+`<userData>/models/<id>.litertlm` with a second copy in the engine's directory. At startup it
+deletes exactly these, if present: `litert-lm-home/models/e4b/` and `.../12b/` (weights and
+caches), and `models/gemma-4-{e2b,e4b,12b}.litertlm` with their `.part` files, then `models/` itself
+once empty. A legacy `gemma-4-e2b.litertlm` that is exactly `MODEL_BYTES` long is moved into
+`models/e2b/model.litertlm` instead when the engine has no model yet, which saves a 2.6 GB
+download; any other legacy E2B file is deleted. `models/e2b` (when it already has a model), the
+recogniser, settings, history and logs are never touched.
 
 ## Push-to-talk overlay (system-wide hold-to-talk)
 
 Hold a key anywhere (not just while Blurt's window is focused) to start dictating into a small
 floating pill, release to stop.
 
-**Flow:** hold key down -> pill appears bottom-center of the primary display -> a short tone plays
-once the microphone is genuinely capturing audio (device open can take ~1-2s) -> live transcript
+**Flow:** hold key down -> pill appears bottom-center of the primary display, its dot grey ("Opening
+mic…") -> a short tone plays and the dot turns red and pulses once the microphone is genuinely
+capturing audio (device open can take ~1-2s), so a missed tone still has a visual cue -> live transcript
 streams in -> release key -> pill shows "Cleaning up..." -> cleanup pass runs -> cleaned text is
 always copied to the clipboard, then (if enabled) pasted into whichever app currently has OS focus
 via a simulated Ctrl+V immediately on cleanup completion -> pill briefly shows an inline word-diff
@@ -597,11 +650,11 @@ Under Electron's `app.getPath('userData')`:
 
 - `history.json`: array of `DictationEntry` (raw transcript, cleaned text, current display text,
   which transform (if any) produced it, word count, duration, WPM, timestamp)
-- `settings.json`: the `Settings` object (model id, sidecar config, auto-copy, custom vocabulary,
+- `settings.json`: the `Settings` object (auto-copy, custom vocabulary,
   hotkey accelerator, push-to-talk enable/key/auto-paste)
-- `litert-lm-home/models/<alias>/`: the engine's `LITERT_LM_DIR` - `model.litertlm` (the one copy
-  of a downloaded model), `model.litertlm.part` for an in-progress or interrupted download, and
-  the engine's shader/weight caches
+- `litert-lm-home/models/e2b/`: the engine's `LITERT_LM_DIR` - `model.litertlm` (the one copy of the
+  downloaded model), `model.litertlm.part` for an in-progress or interrupted download, and the
+  engine's shader/weight caches
 - `recognizer/`: the speech recogniser's ONNX files, downloaded once (see `recognizerManager.ts`)
 - `logs/main.log`: rotating main-process log (Settings has an "Open logs folder" button)
 

@@ -7,9 +7,11 @@ of this. See the main [README.md](README.md) for the installer download.
 This assumes you've read [CONTRIBUTING.md](CONTRIBUTING.md)'s "The real backend: LiteRT-LM"
 section for the wire-protocol/architecture background; this doc is the Windows-specific how-to.
 
-Everything below was verified against a real `litert-lm` 0.14.0 pip install. GPU execution
+The runtime is pinned at `litert-lm` 0.20.1, on which the sidecar was re-verified (GPU engine, MTP
+drafter, speech route, fallback ladder, engine-cache purge). Findings 1 and 2 and the first
+tokens/s table below are from 0.14.0; the dictation replay numbers are from 0.20.1. GPU execution
 specifically was verified against a real discrete NVIDIA GPU. See "GPU acceleration" below for the
-exact commands/log lines and measured tokens/s.
+exact commands/log lines and measurements.
 
 ## 1. Install Python 3.11+
 
@@ -67,24 +69,17 @@ litert-lm --version
 
 `litert-lm serve` only serves models that have been **registered** via `litert-lm import`. A
 plain download or `.litertlm` file sitting on disk isn't enough on its own. Import gives the model
-a short **alias**, and that alias (not the HuggingFace repo name, not any internal app ID) is what
-goes in the `"model"` field of every request. Import is only a copy to
-`$LITERT_LM_DIR/models/<alias>/model.litertlm`, so Blurt's `ModelManager`
-(`src/main/backend/modelManager.ts`) skips it and downloads straight to that path. If you're
-setting things up by hand or debugging, here's the equivalent manually:
+a short **alias**, and that alias (not the HuggingFace repo name) is what goes in the `"model"`
+field of every request. Import is only a copy to `$LITERT_LM_DIR/models/<alias>/model.litertlm`,
+so Blurt's `ModelManager` (`src/main/backend/modelManager.ts`) skips it and downloads straight to
+that path. Blurt uses one model, Gemma 4 E2B (~2.4 GiB), under the alias `e2b`. If you're setting
+things up by hand or debugging, here's the equivalent manually:
 
 ```powershell
-# E2B - smallest, ~2.4 GiB, fastest, least capable
 litert-lm import --from-huggingface-repo litert-community/gemma-4-E2B-it-litert-lm gemma-4-E2B-it.litertlm e2b
-
-# E4B - ~3.4 GiB
-litert-lm import --from-huggingface-repo litert-community/gemma-4-E4B-it-litert-lm gemma-4-E4B-it.litertlm e4b
-
-# 12B - ~6.1 GiB, most capable
-litert-lm import --from-huggingface-repo litert-community/gemma-4-12B-it-litert-lm gemma-4-12B-it.litertlm 12b
 ```
 
-All three repos are ungated (Apache-2.0, no HuggingFace account/token needed). Downloads land in
+The repo is ungated (Apache-2.0, no HuggingFace account/token needed). Downloads land in
 `%USERPROFILE%\.litert-lm\models\<alias>\model.litertlm` by default (overridable via the
 `LITERT_LM_DIR` environment variable; the app sets this itself to a sandboxed folder under its own
 `userData` directory so it never touches your real `~/.litert-lm`; see
@@ -96,11 +91,7 @@ Verify with:
 litert-lm list
 ```
 
-which should show your imported alias(es) with their size and import timestamp.
-
-**Recommendation**: start with **E2B** to confirm everything works before committing disk/RAM to a
-bigger model. E4B and 12B are more capable but slower, and everything runs through the same GPU/CPU
-path described below regardless of which one you pick.
+which should show your imported alias with its size and import timestamp.
 
 ## 5. Run in dev (`npm run dev`)
 
@@ -120,17 +111,16 @@ npm run dev
    with a direct path to your GPU's driver stack. A WSL2 process sits behind virtualized GPU
    passthrough with no real Vulkan ICD in the common case, so the sidecar falls back to CPU via its
    own fallback logic instead of actually using the GPU. The app knows and shows this truthfully
-   (Settings reads "Running on CPU", status pill reads "Ready · CPU") rather than displaying
+   (the status pill reads "Ready · CPU") rather than displaying
    anything it hasn't observed.
 
 Both the Electron app and the `litert-lm serve` sidecar run as native Windows processes on the same
 machine. There's no need to split them across hosts.
 
-Once the window opens, open **Settings**, pick a model, and hit Download if it isn't already
-"Installed" (the in-app downloader fetches the same HuggingFace file as step 4, straight into the
-app's own `userData/litert-lm-home/models/<alias>/model.litertlm`; if you already imported by hand,
-use the in-app Download button anyway, since the app doesn't read models imported entirely outside
-its own folder).
+Once the window opens, Blurt downloads the model itself if it isn't there yet (the status pill
+reads "Language model…" with a percentage). It fetches the same HuggingFace file as step
+4, straight into the app's own `userData/litert-lm-home/models/e2b/model.litertlm`; a model you
+imported by hand is not used, since the app doesn't read models imported outside its own folder.
 
 Blurt runs `resources/serve_gpu.py` through the venv Python that `npm run dev` bootstraps for a
 packaged build (see "GPU acceleration" below), on a free port the operating system picks at each
@@ -142,7 +132,9 @@ vs. CPU either; it's decided automatically per machine.
 **Short version: GPU acceleration is automatic. It was verified end-to-end against a real discrete
 NVIDIA GPU with 6 GB of VRAM, and decode throughput is ~3.4x faster than CPU once warm.** Getting
 there needed a small wrapper script, because the pip `serve` CLI itself has no way to select a
-backend. The two findings below explain why, and are still accurate as of `litert-lm` 0.14.0.
+backend. The two findings below explain why. Finding 1 was re-checked on `litert-lm` 0.20.1 (where
+`serve` also reads a per-model entry from `config.json`, which `serve_gpu.py` now sets in memory);
+Finding 2 was measured on 0.14.0.
 
 ### Supported hardware (this is not NVIDIA/RTX-specific)
 
@@ -161,14 +153,15 @@ Confirmed on a machine with both an NVIDIA dGPU and an Intel iGPU: Dawn's defaul
 discrete GPU with zero configuration. If a different machine's default enumeration ever prefers the
 integrated GPU instead, there is currently no supported knob to override that.
 
-**Minimum VRAM**: budget **at least 4 GB of VRAM for E2B/E4B on GPU**, derived from this model's
+**Minimum VRAM**: budget **at least 4 GB of VRAM for E2B on GPU**, derived from this model's
 measured GPU-resident footprint (~3.9 GB warm). A 6 GB card (the example used throughout this doc)
-has comfortable headroom. The 12B model was only ever verified on CPU. Don't
-expect it to fit on a 6 GB-class GPU.
+has comfortable headroom. Blurt does not check VRAM up front: a GPU that cannot hold the model
+fails engine creation and the wrapper steps down its fallback ladder (to CPU if it has to), as
+described below.
 
 **Unsupported hardware**: no compatible DX12 adapter (or a GPU below Dawn's required feature level)
 means the wrapper's own fallback (see "Fallback if GPU init fails" below) catches the failed engine
-creation and retries on CPU for the rest of that process's lifetime. This is reported truthfully as
+creation and walks down to CPU for the rest of that process's lifetime. This is reported truthfully as
 "CPU (GPU unavailable)", never a silent/wrong "GPU" claim.
 
 **Verify what's actually running, vendor-neutral**:
@@ -183,16 +176,22 @@ Same idea either way, no NVIDIA-specific tool required.
 ```
 Usage: litert-lm serve [OPTIONS]
 Options:
-  --host TEXT         Host to listen on  [default: 0.0.0.0]
+  --config FILE       Path to a custom config.json file...
+  --host TEXT         Host to listen on  [default: 127.0.0.1]
   --port INTEGER      Port to listen on  [default: 9379]
   --cors-origin TEXT  Allowed CORS origins...
   --verbose           Enable verbose logging
 ```
 
-No `--backend`. Reading the installed `litert_lm_cli/commands/serve_util.py`, the server always
-calls `model.parse_backend(None, model_obj=m)` for the main model. That is, it auto-detects from
-the model file's own metadata and never lets you force it via `serve`'s CLI. (`litert-lm benchmark`
-and `litert-lm run` _do_ expose an explicit `--backend [cpu|gpu|npu]` flag, just not `serve`.)
+No `--backend` (the listing above is 0.20.1's; 0.14.0's had no `--config` and listened on `0.0.0.0`
+by default). Reading the installed `litert_lm_cli/commands/serve/util.py` (0.14.0: `serve_util.py`),
+the server calls `model.parse_backend(None, model_obj=m)` for the main model. With no backend
+argument that takes the model's `backend` from litert-lm's per-model config
+(`$LITERT_LM_DIR/config.json`, loaded once and cached in memory) if it has one, and otherwise
+auto-detects from the model file's own metadata (0.14.0 had no config and always auto-detected). So
+`serve`'s CLI never lets you force the backend, but that per-model config entry is the supported
+lever, and it is what `serve_gpu.py` sets. (`litert-lm benchmark` and `litert-lm run` _do_ expose an
+explicit `--backend [cpu|gpu|npu]` flag, just not `serve`.)
 
 **Finding 2: the Gemma-4 `.litertlm` exports declare a hardcoded `cpu` backend constraint in their
 own metadata for every section** (including the optional audio/vision adapters), which is what
@@ -218,8 +217,8 @@ I0000 ... engine_settings.cc:98] The Audio backend constraint is matched: CPU
 (`<name>`/`<arch>`/`<vendor>` come from your driver, same as elsewhere in this doc; on the machine
 this was measured on, `vendor` read `nvidia`.)
 
-**Measured tokens/s** (`litert-lm benchmark`, Gemma 4 E2B, a 6 GB discrete NVIDIA GPU, 128 prefill /
-64 decode tokens, `--cache disk` default):
+**Measured tokens/s on `litert-lm` 0.14.0, no drafter** (`litert-lm benchmark`, Gemma 4 E2B, a 6 GB
+discrete NVIDIA GPU, 128 prefill / 64 decode tokens, `--cache disk` default):
 
 | Backend                         | Prefill tok/s | Decode tok/s | Init time                         |
 | ------------------------------- | ------------- | ------------ | --------------------------------- |
@@ -234,26 +233,86 @@ terms and decode length is what you feel. The first run after enabling GPU pays 
 shader-compile cost (`--cache disk`, the default, persists the compiled shaders next to the model
 file so every run after the first is warm).
 
+**What Blurt measures on `litert-lm` 0.20.1 with the MTP drafter.** The benchmark above is the raw
+engine on 0.14.0. The number that matters is a dictation: 33 real cleanup requests (27 short, 2
+medium, 4 over 1,000 characters) replayed one after another through the sidecar over HTTP, as the
+app sends them, on an RTX 3060 Laptop GPU with 6 GB:
+
+| Sidecar                              | All 33 requests | Short request, median | Long request, mean | First token, median |
+| ------------------------------------ | --------------- | --------------------- | ------------------ | ------------------- |
+| 0.14.0, GPU, no drafter              | 103 s           | 0.41 s                | 22 s               | 0.22 s              |
+| 0.20.1, GPU, MTP drafter (this repo) | 48 s            | 0.25 s                | 10 s               | 0.16 s              |
+
+That is about 2.1x less total time, and the long chunks, where decode dominates, take less than half
+as long (output rate ~320 -> ~530 characters/s). On 0.20.1 the engine is ready about 2.6 s after the
+process starts when its caches are warm, and about 8 s on the first start after they were purged
+(see "Engine caches" below). The numbers come from replaying the requests once each, so expect a few
+percent of run-to-run noise.
+
 **How Blurt gets GPU without a `litert-lm serve --backend` flag:** `resources/serve_gpu.py` is a
-thin wrapper (see its own doc comment for the full mechanism) that monkeypatches
-`litert_lm_cli.commands.serve_util`'s backend-resolution function so the _main_ model is forced onto
-GPU while the audio/vision adapters are left on their own (correctly CPU-constrained) default. This
+thin wrapper (see its own doc comment for the full mechanism) that sets the model's entry in
+litert-lm's own per-model config (`backend: gpu`, plus `speculative_decoding: on` for the MTP
+drafter) before the engine loads, so the _main_ model is forced onto GPU while the audio/vision
+adapters are left on their own (correctly CPU-constrained) default. This
 was verified end-to-end against a real `litert-lm serve` process spawned this way, hitting
 `/v1/chat/completions` and getting back a real completion with `MainExecutorSettings: backend: GPU`
 and the `Selected adapter: ... Direct3D 12` line in the log. The sidecar always runs
 this wrapper; there is no separate CPU-only command to opt into.
 
-**Fallback if GPU init fails**: the wrapper catches a failed GPU engine-creation and retries the
-same request on CPU, logging a `[serve_gpu] GPU engine initialization failed (...); falling back to
-CPU backend` line, then stays on CPU for the rest of that sidecar process's lifetime. If the
-sidecar process dies before ever reporting ready at all (a harder failure than a single request
-falling back), the app's own `Sidecar` retries the whole process once more with CPU forced via
-`LITERT_LM_SERVE_BACKEND=cpu`, so a machine without a working GPU still ends up running rather than
-stuck in an error state. Crucially, none of this fallback is silent to the user: the wrapper eagerly
-creates the engine at process startup (before the sidecar looks "ready" to the Electron app) and
-prints an unambiguous `BLURT_EFFECTIVE_BACKEND=gpu`/`=cpu` marker line to stdout as soon as it
-knows which backend it actually got. The app parses that marker, and the Settings readout / status
-pill reflect the real backend, not just the one it hoped for.
+**Fallback if GPU init fails**: the wrapper loads the engine at startup down a three-step ladder,
+each step tried once:
+
+1. the GPU with the MTP drafter (speculative decoding on),
+2. the GPU without the drafter,
+3. the CPU (the drafter only ever runs on the GPU).
+
+Each failed step logs one line, `[serve_gpu] engine load on the GPU with speculative decoding failed
+(...); trying the GPU without speculative decoding.` and then the same for the next step; the step
+that works logs `[serve_gpu] engine ready on gpu, speculative decoding off` (or `on`, or `cpu`). A
+drafter problem therefore costs only the drafter, not the GPU. The sidecar stays on whatever step
+worked for that process's lifetime. If the CPU load fails too, or the model file is missing (no
+point trying other steps), the process exits with code 1 at once. If the sidecar process dies before
+ever reporting ready at all (a harder failure, such as a native crash), the app's own `Sidecar`
+retries the whole process once more with CPU forced via `LITERT_LM_SERVE_BACKEND=cpu`, so a machine
+without a working GPU still ends up running rather than stuck in an error state. Crucially, none of
+this fallback is silent to the user: the wrapper eagerly creates the engine at process startup
+(before the sidecar looks "ready" to the Electron app) and prints an unambiguous
+`BLURT_EFFECTIVE_BACKEND=gpu`/`=cpu` marker line to stdout as soon as it knows which backend it
+actually got. The app parses that marker, and the status pill reflects the real backend, not just
+the one it hoped for. The marker contract does not change with the ladder: it is still `gpu` or
+`cpu`, and whether the drafter is on shows only in the `[serve_gpu]` log line.
+
+**Engine caches and the runtime marker.** The engine writes its compiled-model caches (shader and
+program caches, XNNPack weight caches) next to the model, as
+`userData/litert-lm-home/models/e2b/model.litertlm_<mtime>_<size>...`. A new `litert-lm` may keep a
+cache's file name but change what is in it, or leave old files behind. Upgrading a real 0.14 folder
+to 0.20.1 turned the 12.9 MB program cache into a 26.5 MB mix of old and new entries, and 0.20 never
+reads 0.14's differently named ~323 MB encoder caches (in that test the engine deleted them itself
+on the first start, but nothing promises that for other versions). So the model folder carries a
+small marker, `.blurt-cache-runtime`, holding the `litert-lm` version that wrote the caches
+(for example `litert-lm 0.20.1`, from `importlib.metadata`). At startup, before the engine loads, if
+the marker is missing or names another version, `serve_gpu.py` deletes every file in that folder
+except `model.litertlm` and logs `[serve_gpu] engine caches were written by ..., this is ...:
+removed N file(s), M MB; the engine rebuilds them once`. It writes the marker after the engine has
+loaded, so a start that dies halfway purges again next time, and a file that cannot be deleted
+withholds the marker for the same reason. When the marker matches it logs `engine caches were written
+by litert-lm 0.20.1: kept`. `model.litertlm` is never touched, and neither are subfolders or a
+folder with no model in it (a half-downloaded `.part` file is not swept). The cost is one cold start
+after a runtime change (about 8 s instead of about 2.6 s here), after which starts are warm again.
+
+**Patch guards.** `serve_gpu.py` reaches into `litert-lm` internals, so it checks them at startup
+rather than failing silently after an upgrade. It logs `[serve_gpu] litert-lm 0.20.1 (these patches
+were written for 0.20.1)` and, if the installed version differs, a `!!! WARNING !!!` line saying
+the patches may be broken; it never exits over that. It warns the same way, and skips the affected
+patch, when a target is missing (`openai_chat_completions` has no `litert_lm` global,
+`LiteRTLMServer` or `get_or_initialize_server_engine` moved or changed signature,
+`OpenAIHandler.do_POST` gone, `ModelConfig` lost its `backend` or `speculative_decoding` field). It
+also warns when a patch would be installed but pointless: the chat handler no longer calls
+`litert_lm.ConstrainedDecodingConfig(...)`, `config.load_config()` stopped returning a cached
+object (the in-memory config edit relies on that), or `litert-lm` does not read back the backend and
+drafter setting that was just made. After each load it reports the backend the engine really
+reports, so the `BLURT_EFFECTIVE_BACKEND` marker stays truthful even then. After upgrading the pin,
+grep a sidecar log for `WARNING` before trusting it.
 
 **If you want to re-verify any of this yourself** once you've imported a model:
 
@@ -272,7 +331,7 @@ exposes.
 
 ### Verifying GPU: "is it actually on?"
 
-The Settings readout and status pill tell the truth, but here's how to double-check yourself in
+The status pill tells the truth, but here's how to double-check yourself in
 under a minute:
 
 - **Status pill** (top of the app window): `Ready · GPU` once the sidecar's engine has actually
@@ -371,10 +430,10 @@ target does.
 - [ ] `winget install -e --id Python.Python.3.12` (or any 3.11+)
 - [ ] `winget install -e --id OpenJS.NodeJS.LTS` and confirm `node --version` is >= 22.12.0
 - [ ] `pip install litert-lm`
-- [ ] `litert-lm import --from-huggingface-repo litert-community/gemma-4-E2B-it-litert-lm gemma-4-E2B-it.litertlm e2b` (or e4b/12b)
-- [ ] `npm install && npm run dev`, then in Settings pick a model and hit Download
+- [ ] `litert-lm import --from-huggingface-repo litert-community/gemma-4-E2B-it-litert-lm gemma-4-E2B-it.litertlm e2b`
+- [ ] `npm install && npm run dev`; the first launch downloads the model by itself
 - [ ] GPU acceleration is automatic (~3.4x faster decode, measured on a discrete NVIDIA GPU; see
-      section 6); drops to CPU on its own if GPU init fails, and Settings/the status pill say so
+      section 6); drops to CPU on its own if GPU init fails, and the status pill says so
       truthfully if it does
 - [ ] Model/VRAM is cleaned up on quit _and_ on a hard crash; see "Crash-safe cleanup" above
 - [ ] `npm run build && npm run build:win` on a real Windows machine to produce an installer
