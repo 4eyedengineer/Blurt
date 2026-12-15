@@ -33,7 +33,7 @@ import { shouldLaunchPartialTick } from './partialTickScheduler'
 import { ThrottledTextEmitter } from './streamThrottle'
 import { stitchTranscript } from './transcriptStitcher'
 import { MAX_CLEANUP_CHARS, splitForCleanup } from './textChunker'
-import { collapseRepeatedPhrases } from './repeatedPhrases'
+import { holdToContract, stripFillerSounds } from './cleanupContract'
 import { log } from '../log'
 
 /**
@@ -84,6 +84,22 @@ const DEBUG_AUDIO_ENV_VAR = 'BLURT_DEBUG_AUDIO'
  */
 function isBlank(text: string): boolean {
   return text.trim().length === 0
+}
+
+/**
+ * `reply` held to the cleanup rules as a cleanup of `chunk` (see cleanupContract.ts): passages
+ * that change what was said are put back as transcribed. Logs counts and lengths, never the text:
+ * it is the user's dictation.
+ */
+function keepToContract(chunk: string, reply: string, spellings: readonly string[]): string {
+  const held = holdToContract(chunk, reply, spellings)
+  if (held.refused > 0) {
+    log.warn(
+      `litertBackend: cleanup changed what was said in ${held.refused} place(s) - keeping ` +
+        `those as transcribed (input ${chunk.length} chars, reply ${reply.length} chars)`
+    )
+  }
+  return held.text
 }
 
 interface LitertSession {
@@ -650,12 +666,20 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
    * Cleans dictated text in as many requests as it takes: the context holds prompt, text and reply,
    * so past a few thousand characters one request is rejected (see textChunker.ts). Over-limit text
    * is split at sentence boundaries and cleaned piecewise.
+   *
+   * Filler sounds are removed in code first. Each reply is then held to the cleanup rules (see
+   * cleanupContract.ts): a sentence in which the model changed what was said (answered a dictated
+   * question, dropped an aside, "fixed" grammar) is put back as transcribed, so it never reaches
+   * the screen or the clipboard. Only cleanup is held to them: transform and voiceEdit exist to
+   * rewrite.
    */
   async cleanup(text: string, operationId?: string): Promise<string> {
     if (isBlank(text)) return this.refuseBlankRewrite('cleanup')
 
-    // Collapse repeated phrases before the model sees them (see repeatedPhrases.ts).
-    const chunks = splitForCleanup(collapseRepeatedPhrases(text))
+    const prepared = stripFillerSounds(text)
+    // Nothing but filler sounds: nothing was said, and an empty message invites invention.
+    if (isBlank(prepared)) return ''
+    const chunks = splitForCleanup(prepared)
     if (chunks.length > 1) {
       log.info(
         `litertBackend: cleanup input is ${text.length} chars - splitting into ` +
@@ -663,18 +687,23 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
       )
     }
 
+    // Spellings only: `heard -> wanted` corrections were already applied to the transcript.
+    const spellings = this.vocabulary().spellings
     const cleaned: string[] = []
     for (const chunk of chunks) {
       const request = buildCleanupRequest({
         model: this.options.modelId,
         text: chunk,
-        // Spellings only: `heard -> wanted` corrections were already applied to the transcript.
-        vocabulary: this.vocabulary().spellings
+        vocabulary: spellings
       })
       // Each chunk streams on top of the ones already done.
       const done = cleaned.join(' ')
       const prefix = done ? `${done} ` : ''
-      cleaned.push(await this.runStreamingRequest(request, operationId, prefix))
+      cleaned.push(
+        await this.runStreamingRequest(request, operationId, prefix, (reply) =>
+          keepToContract(chunk, reply, spellings)
+        )
+      )
     }
     return cleaned.join(' ')
   }
@@ -702,15 +731,20 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
    * Runs a chat-completions request, streaming throttled progress over 'text-stream-progress' when
    * `operationId` is given. `streamPrefix` is text already finished by earlier requests in the same
    * operation, prepended to what is streamed (not to the return value).
+   *
+   * `vet`, given the finished reply, returns the text to use in its place (or the reply itself).
+   * It runs before the final stream emit, so the last text the renderer is shown is the text
+   * returned. The partial emits while the reply is still arriving are the raw model output.
    */
   private async runStreamingRequest(
     request: ChatCompletionRequestBody,
     operationId?: string,
-    streamPrefix = ''
+    streamPrefix = '',
+    vet: (reply: string) => string = (reply) => reply
   ): Promise<string> {
     if (!operationId) {
       const raw = await this.enqueue(() => this.chatCompletion(request))
-      return stripModelPreamble(raw)
+      return vet(stripModelPreamble(raw))
     }
 
     const throttled = new ThrottledTextEmitter({
@@ -723,7 +757,7 @@ export class LitertBackend implements InferenceBackend, BackendErrorSource {
           throttled.push(streamPrefix + stripModelPreamble(accumulated))
         )
       )
-      const text = stripModelPreamble(raw)
+      const text = vet(stripModelPreamble(raw))
       throttled.flush(streamPrefix + text)
       return text
     } finally {

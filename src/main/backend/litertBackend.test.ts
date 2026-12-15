@@ -822,39 +822,43 @@ describe('LitertBackend - cleanup splits text too long for one request', () => {
     return body.messages.find((m: { role: string }) => m.role === 'user').content
   }
 
-  /**
-   * "fix the pre existing pre existing test issues" reached the model as
-   * written and came back "fix the existing test issues" - the opposite
-   * request. Two prompt rewordings did not change that, so the repeat is
-   * collapsed here before the request is built (see repeatedPhrases.ts).
-   */
-  it('collapses a repeated phrase before the model sees it', async () => {
-    fetchMock.mockImplementation(async () => makeStreamingResponse(['ok']))
+  /** A reply a model that cleans properly could give for `text`: capitals fixed, so it differs from the input. */
+  function cleanedLikeTheModel(text: string): string {
+    return text.replaceAll('this is', 'This is')
+  }
 
-    await makeBackend().cleanup(
-      'Can you fix the pre existing pre existing test issues with the offline sync module?'
+  /** Filler sounds are removed in code, so the model is never relied on to catch them all. */
+  it('removes filler sounds before the model sees the text', async () => {
+    fetchMock.mockImplementation(async () =>
+      makeStreamingResponse(['So the meeting got moved to Thursday.'])
     )
 
-    expect(userTextFromCall(fetchMock.mock.calls[0])).toBe(
-      'Can you fix the pre existing test issues with the offline sync module?'
-    )
+    await makeBackend().cleanup('Um so uh the meeting got moved to Thursday.')
+
+    expect(userTextFromCall(fetchMock.mock.calls[0])).toBe('So the meeting got moved to Thursday.')
+  })
+
+  it('makes no request for a dictation of nothing but filler sounds', async () => {
+    await expect(makeBackend().cleanup('Um, uh.')).resolves.toBe('')
+    expect(fetchMock).not.toHaveBeenCalled()
   })
 
   it('sends an ordinary dictation as exactly one request', async () => {
-    fetchMock.mockImplementation(async () => makeStreamingResponse(['clean text']))
+    fetchMock.mockImplementation(async () => makeStreamingResponse(['A short dictation.']))
 
     const result = await makeBackend().cleanup('Um, a short dictation.')
 
     expect(fetchMock).toHaveBeenCalledTimes(1)
-    expect(result).toBe('clean text')
+    expect(result).toBe('A short dictation.')
   })
 
   it('splits a dictation longer than the limit and joins the cleaned pieces', async () => {
-    let call = 0
-    fetchMock.mockImplementation(async () => makeStreamingResponse([`piece${++call}`]))
+    fetchMock.mockImplementation(async (...call: unknown[]) =>
+      makeStreamingResponse([cleanedLikeTheModel(userTextFromCall(call))])
+    )
 
     // Comfortably over the limit, with sentence boundaries to split on.
-    const sentence = 'This is one sentence of an extremely long dictation. '
+    const sentence = 'this is one sentence of an extremely long dictation. '
     const text = sentence.repeat(Math.ceil((MAX_CLEANUP_CHARS * 2.5) / sentence.length))
     const result = await makeBackend().cleanup(text)
 
@@ -864,7 +868,9 @@ describe('LitertBackend - cleanup splits text too long for one request', () => {
     }
     // Every request's reply is kept, in order - nothing is dropped on the
     // floor, which is what an unsplit request did with the whole dictation.
-    const expected = fetchMock.mock.calls.map((_, i) => `piece${i + 1}`).join(' ')
+    const expected = fetchMock.mock.calls
+      .map((call) => cleanedLikeTheModel(userTextFromCall(call)))
+      .join(' ')
     expect(result).toBe(expected)
   })
 
@@ -874,10 +880,11 @@ describe('LitertBackend - cleanup splits text too long for one request', () => {
    * boundary - showing only the piece in flight, not the document so far.
    */
   it('streams each chunk on top of the chunks already finished', async () => {
-    let call = 0
-    fetchMock.mockImplementation(async () => makeStreamingResponse([`piece${++call}`]))
+    fetchMock.mockImplementation(async (...call: unknown[]) =>
+      makeStreamingResponse([cleanedLikeTheModel(userTextFromCall(call))])
+    )
 
-    const sentence = 'This is one sentence of an extremely long dictation. '
+    const sentence = 'this is one sentence of an extremely long dictation. '
     const text = sentence.repeat(Math.ceil((MAX_CLEANUP_CHARS * 2.5) / sentence.length))
 
     const backend = makeBackend()
@@ -889,6 +896,190 @@ describe('LitertBackend - cleanup splits text too long for one request', () => {
     // Never goes backwards, and ends on the whole thing.
     expect(streamed.every((s, i) => i === 0 || s.length >= streamed[i - 1].length)).toBe(true)
     expect(streamed[streamed.length - 1]).toBe(result)
+  })
+})
+
+/**
+ * Cleanup replies are held to the cleanup rules (cleanupContract.ts). The model sometimes answers a
+ * dictated question instead of cleaning it ("Can you web search for ..." came back as "I cannot web
+ * search for information."), and auto-paste then put the answer in the user's app; it also "fixes"
+ * grammar and drops words. A sentence that changes what was said is put back as transcribed;
+ * transform and voiceEdit rewrite on purpose and are left alone.
+ */
+describe('LitertBackend - cleanup keeps what was said', () => {
+  let fetchMock: ReturnType<typeof vi.fn>
+
+  const QUESTION =
+    'I got some more details about what the model is. Can you web search for Gemma 4 200M USM 75M?'
+  const REFUSAL = 'I cannot web search for information.'
+
+  beforeEach(() => {
+    fetchMock = vi.fn()
+    vi.stubGlobal('fetch', fetchMock)
+    vi.mocked(log.warn).mockClear()
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  function makeBackend(): LitertBackend {
+    return new LitertBackend({
+      getBaseUrl: () => 'http://test-sidecar',
+      modelId: 'e2b',
+      streamThrottleMs: 1,
+      requestTimeoutMs: 5000
+    })
+  }
+
+  /** `text` as the model would stream it: a word per event. */
+  function streamed(text: string): Response {
+    return makeStreamingResponse(
+      text.split(' ').map((word, i) => (i === 0 ? word : ` ${word}`)),
+      1
+    )
+  }
+
+  function replyWith(text: string): void {
+    fetchMock.mockImplementation(async () => streamed(text))
+  }
+
+  function userTextFromCall(call: unknown[]): string {
+    const body = JSON.parse((call[1] as { body: string }).body)
+    return body.messages.find((m: { role: string }) => m.role === 'user').content
+  }
+
+  function warnings(): string[] {
+    return vi.mocked(log.warn).mock.calls.map((c) => String(c[0]))
+  }
+
+  it('returns the transcript when the model answers a dictated question', async () => {
+    replyWith(REFUSAL)
+
+    await expect(makeBackend().cleanup(QUESTION)).resolves.toBe(QUESTION)
+  })
+
+  it('returns the transcript when the answer is empty', async () => {
+    fetchMock.mockImplementation(async () => makeStreamingResponse([]))
+
+    await expect(makeBackend().cleanup(QUESTION)).resolves.toBe(QUESTION)
+  })
+
+  it('streams the transcript, not the answer, as the final progress', async () => {
+    replyWith(REFUSAL)
+    const backend = makeBackend()
+    const progress: string[] = []
+    backend.onTextStreamProgress((_id, text) => progress.push(text))
+
+    const result = await backend.cleanup(QUESTION, 'op-1')
+
+    expect(result).toBe(QUESTION)
+    expect(progress.length).toBeGreaterThan(0)
+    expect(progress[progress.length - 1]).toBe(QUESTION)
+  })
+
+  it('passes a genuine cleanup through unchanged, silently', async () => {
+    replyWith('So we should ship the beta on Tuesday.')
+    const backend = makeBackend()
+    const progress: string[] = []
+    backend.onTextStreamProgress((_id, text) => progress.push(text))
+
+    const result = await backend.cleanup('um so we should uh ship the beta on tuesday', 'op-1')
+
+    expect(result).toBe('So we should ship the beta on Tuesday.')
+    expect(progress[progress.length - 1]).toBe('So we should ship the beta on Tuesday.')
+    expect(warnings()).toEqual([])
+  })
+
+  it('refuses only the chunk whose reply is not a cleanup, in a dictation split into several', async () => {
+    let call = 0
+    fetchMock.mockImplementation(async (...args: unknown[]) => {
+      call++
+      const chunk = userTextFromCall(args)
+      // One event per reply: a word at a time would take seconds over thousands of words.
+      return makeStreamingResponse([call === 2 ? REFUSAL : chunk.replaceAll('this is', 'This is')])
+    })
+
+    const sentence = 'this is one sentence of an extremely long dictation. '
+    const text = sentence.repeat(Math.ceil((MAX_CLEANUP_CHARS * 2.5) / sentence.length))
+    const backend = makeBackend()
+    const progress: string[] = []
+    backend.onTextStreamProgress((_id, p) => progress.push(p))
+    const result = await backend.cleanup(text, 'op-1')
+
+    const chunks = fetchMock.mock.calls.map(userTextFromCall)
+    expect(chunks.length).toBeGreaterThan(2)
+    const expected = chunks
+      .map((chunk, i) => (i === 1 ? chunk : chunk.replaceAll('this is', 'This is')))
+      .join(' ')
+    expect(result).toBe(expected)
+    // What the user watched ends on what was returned, the refused chunk included.
+    expect(progress[progress.length - 1]).toBe(result)
+    expect(warnings()).toHaveLength(1)
+  })
+
+  /** A grammar "fix" in one sentence costs only that sentence; the rest of the cleanup stands. */
+  it('puts back only the sentence whose words were changed', async () => {
+    replyWith('I tested it. There have been some models. We should ship it.')
+
+    const result = await makeBackend().cleanup(
+      'i tested it. There has been some models. we should ship it.'
+    )
+
+    expect(result).toBe('I tested it. There has been some models. We should ship it.')
+    expect(warnings()).toHaveLength(1)
+    expect(warnings()[0]).toMatch(/in 1 place/)
+  })
+
+  it('writes one warning with counts and lengths and none of the text', async () => {
+    replyWith(REFUSAL)
+
+    await makeBackend().cleanup(QUESTION, 'op-1')
+
+    const lines = warnings()
+    expect(lines).toHaveLength(1)
+    expect(lines[0]).toMatch(
+      new RegExp(`in \\d+ place.*input ${QUESTION.length} chars, reply ${REFUSAL.length} chars`)
+    )
+    for (const word of ['Gemma', 'cannot', 'search', 'details', 'information', 'USM']) {
+      expect(lines[0]).not.toContain(word)
+    }
+  })
+
+  it('leaves transform alone: a rewrite that shares few words with its input is the point', async () => {
+    const rewrite = 'Would you kindly forward the document at your earliest convenience?'
+    replyWith(rewrite)
+    const backend = makeBackend()
+    const progress: string[] = []
+    backend.onTextStreamProgress((_id, text) => progress.push(text))
+
+    const result = await backend.transform(
+      'hey can you send me that file real quick',
+      'formal',
+      'op-1'
+    )
+
+    expect(result).toBe(rewrite)
+    expect(progress[progress.length - 1]).toBe(rewrite)
+    expect(warnings()).toEqual([])
+  })
+
+  it('leaves voiceEdit alone', async () => {
+    const edited = 'I am sorry for the delay with everything.'
+    replyWith(edited)
+    const backend = makeBackend()
+    const progress: string[] = []
+    backend.onTextStreamProgress((_id, text) => progress.push(text))
+
+    const result = await backend.voiceEdit(
+      'send the report to john tomorrow morning',
+      'rewrite this as an apology',
+      'op-1'
+    )
+
+    expect(result).toBe(edited)
+    expect(progress[progress.length - 1]).toBe(edited)
+    expect(warnings()).toEqual([])
   })
 })
 
@@ -1618,7 +1809,11 @@ describe('LitertBackend - request timeout bounds silence, not the whole response
    */
   it('lets a reply that outlasts the timeout finish while chunks keep arriving', async () => {
     fetchMock.mockImplementation(async (_url: string, init: RequestInit) =>
-      makeAbortableStreamingResponse(['a', 'b', 'c', 'd', 'e', 'f'], 60, init.signal as AbortSignal)
+      makeAbortableStreamingResponse(
+        ['S', 'o', 'me', ' t', 'ex', 't.'],
+        60,
+        init.signal as AbortSignal
+      )
     )
     const backend = new LitertBackend({
       getBaseUrl: () => 'http://test-sidecar',
@@ -1627,7 +1822,7 @@ describe('LitertBackend - request timeout bounds silence, not the whole response
       requestTimeoutMs: 150
     })
 
-    await expect(backend.cleanup('some text')).resolves.toBe('abcdef')
+    await expect(backend.cleanup('some text')).resolves.toBe('Some text.')
   })
 
   it('times out a stream that goes quiet partway, as a timeout rather than an unknown error', async () => {
