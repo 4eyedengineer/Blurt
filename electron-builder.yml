@@ -68,6 +68,8 @@ files:
   - '!{.eslintcache,eslint.config.mjs,.prettierignore,.prettierrc.yaml,dev-app-update.yml,CHANGELOG.md,README.md}'
   - '!{.env,.env.*,.npmrc,pnpm-lock.yaml}'
   - '!{tsconfig.json,tsconfig.node.json,tsconfig.web.json}'
+  # README images: for GitHub, not the app.
+  - '!docs/**'
   # Any stray *.log file sitting in the project root (e.g. a build's own
   # captured output, redirected to a file by mistake) must never be picked
   # up by this glob - packing a file that's still being actively written

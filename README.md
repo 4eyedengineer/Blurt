@@ -5,6 +5,15 @@ clean text with filler words removed and punctuation and capitalization fixed, r
 anywhere. Speech recognition (NVIDIA Parakeet) and text cleanup (a local Gemma model) both run on
 your own machine, so nothing you say leaves your computer.
 
+<p align="center">
+  <img src="docs/images/push-to-talk.gif" width="760" alt="The push-to-talk pill: a grey dot reading Opening mic, then a red pulsing dot as the spoken words stream in, then Cleaning up, a brief view of the filler words removed, and the cleaned sentence marked Pasted">
+</p>
+
+<p align="center">
+  <a href="docs/images/dictate.png"><img src="docs/images/dictate.png" width="49%" alt="The Dictate screen after a dictation, showing the filler words and repeats cleanup removed and the numbers it wrote as digits"></a>
+  <a href="docs/images/history.png"><img src="docs/images/history.png" width="49%" alt="The History screen listing past dictations with their time, word count and words per minute"></a>
+</p>
+
 macOS support (Apple Silicon) is written and in the repository, but nothing has been run on a Mac
 yet and there is no supported macOS release yet. The `macos-preview-1` entry on the Releases page
 is an old 1.1.0 test build, not something to install. See [MACOS.md](MACOS.md) for the current
@@ -18,8 +27,6 @@ day, and it is the direct inspiration for this project's design, from the hold-t
 cleanup pass that runs after transcription. Blurt is an independent reimplementation for Windows,
 which Eloquent does not currently target. It is not a Google product and is not affiliated with or
 endorsed by Google.
-
-<!-- TODO: add a screenshot or short GIF of the Dictate screen and the push-to-talk overlay here -->
 
 ## Requirements
 
