@@ -1,4 +1,3 @@
-import { MODEL_CATALOG } from '../../shared/models'
 import { PTT_KEY_OPTIONS, type PushToTalkSettings, type Settings } from '../../shared/types'
 import { log } from '../log'
 
@@ -63,7 +62,6 @@ const PUSH_TO_TALK: Record<keyof PushToTalkSettings, Check> = {
 
 // `hotkey` is absent on purpose: `settings:updateHotkey` registers the accelerator first.
 const FIELDS: Record<Exclude<keyof Settings, 'hotkey'>, Check> = {
-  modelId: oneOf(MODEL_CATALOG.map((model) => model.id)),
   autoCopyOnCleanup: bool,
   customVocabulary: stringArray,
   runInBackground: bool,

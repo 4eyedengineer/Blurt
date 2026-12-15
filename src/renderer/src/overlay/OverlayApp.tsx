@@ -58,6 +58,7 @@ function Teleprompter({ updateKey, children }: TeleprompterProps): React.JSX.Ele
 export function OverlayApp(): React.JSX.Element {
   const {
     phase,
+    live,
     liveText,
     finalText,
     diffTokens,
@@ -75,12 +76,13 @@ export function OverlayApp(): React.JSX.Element {
   }
 
   const badge = pasteBadge({ copied, pasted, pasteMessage, cleanupFailed, incomplete })
+  // Grey and still until the microphone is capturing (when the ready tone plays), then red and pulsing.
+  const dotState =
+    phase !== 'recording' ? '' : live ? ' overlay-app__dot--pulse' : ' overlay-app__dot--waiting'
 
   return (
     <div className="overlay-app" role="status">
-      <span
-        className={`overlay-app__dot${phase === 'recording' ? ' overlay-app__dot--pulse' : ''}`}
-      />
+      <span className={`overlay-app__dot${dotState}`} />
 
       <div className="overlay-app__body">
         {phase === 'recording' && (
@@ -91,7 +93,9 @@ export function OverlayApp(): React.JSX.Element {
                 style={{ width: `${levelPercent(micLevel)}%` }}
               />
             </div>
-            <Teleprompter updateKey={liveText}>{liveText || 'Listening…'}</Teleprompter>
+            <Teleprompter updateKey={liveText}>
+              {liveText || (live ? 'Listening…' : 'Opening mic…')}
+            </Teleprompter>
           </>
         )}
 

@@ -5,6 +5,11 @@ export type OverlayPhase = 'idle' | 'recording' | 'cleaning' | 'revealing' | 'do
 
 export interface OverlayState {
   phase: OverlayPhase
+  /**
+   * While recording: the microphone is delivering audio, so speech is being captured. False from key-down until the first
+   * chunk, which is when the ready tone plays (see useOverlayPushToTalk); the pill shows red only once this is true.
+   */
+  live: boolean
   liveText: string
   finalText: string
   /** Word-diff of raw -> cleaned text, populated once cleanup finishes; rendered only during 'revealing'. */
@@ -22,6 +27,7 @@ export interface OverlayState {
 
 export const initialOverlayState: OverlayState = {
   phase: 'idle',
+  live: false,
   liveText: '',
   finalText: '',
   diffTokens: [],
@@ -35,6 +41,8 @@ export const initialOverlayState: OverlayState = {
 
 export type OverlayAction =
   | { type: 'start' }
+  /** The first audio of this hold arrived: the microphone is capturing. */
+  | { type: 'live' }
   | { type: 'partial'; text: string }
   | { type: 'stop' }
   | { type: 'cancel' }
@@ -54,6 +62,9 @@ export function overlayReducer(state: OverlayState, action: OverlayAction): Over
   switch (action.type) {
     case 'start':
       return { ...initialOverlayState, phase: 'recording' }
+
+    case 'live':
+      return state.phase === 'recording' && !state.live ? { ...state, live: true } : state
 
     case 'partial':
       return state.phase === 'recording' ? { ...state, liveText: action.text } : state

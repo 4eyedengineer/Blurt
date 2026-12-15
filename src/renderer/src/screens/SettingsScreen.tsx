@@ -1,159 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import type { ModelId, PushToTalkStatus } from '@shared/types'
+import type { PushToTalkStatus } from '@shared/types'
 import { PTT_KEY_OPTIONS, pttKeyLabel } from '@shared/types'
-import type { ModelCatalogEntry, ModelDownloadState } from '@shared/models'
-import { MODEL_CATALOG } from '@shared/models'
-import type { HardwareProbeResult } from '@shared/hardware'
-import { checkModelRequirements, requiredDiskBytes } from '@shared/modelRequirements'
 import { describeUpdateStatus } from '@shared/updater'
 import { useSettings } from '../context/SettingsContext'
-import { useModelManager } from '../hooks/useModelManager'
-import { useBackendStatus } from '../hooks/useBackendStatus'
-import { useHardwareInfo } from '../hooks/useHardwareInfo'
 import { useAudioInputDevices } from '../hooks/useAudioInputDevices'
 import { useUpdateStatus } from '../hooks/useUpdateStatus'
 import { findMisrecognitions, formatCorrection, historyWordSuggestions } from '@shared/vocabulary'
 import { isDictationInProgress, type DictationPhase } from '../hooks/useDictationSession'
 import { Toggle } from '../components/Toggle'
-import { formatBytes } from '../lib/format'
 import './SettingsScreen.css'
 
-/** Which model to pick (UI guidance; names come from `MODEL_CATALOG`). A total Record, so a catalog model without a tagline is a compile error. */
-const MODEL_TAGLINES: Record<ModelId, string> = {
-  'gemma-4-e2b': 'fastest',
-  'gemma-4-e4b': 'balanced',
-  'gemma-4-12b': 'best quality and slowest'
-}
-
 type HotkeyStatus = 'idle' | 'saved' | 'error' | 'unsaved'
-
-function modelStateLabel(state: ModelDownloadState): string {
-  switch (state) {
-    case 'idle':
-      return 'Not downloaded'
-    case 'resolving':
-      return 'Looking up download…'
-    case 'downloading':
-      return 'Downloading…'
-    case 'done':
-      return 'Installed'
-    case 'error':
-      return 'Download failed'
-    case 'cancelled':
-      return 'Cancelled'
-    default:
-      return state
-  }
-}
-
-interface ModelRowProps {
-  entry: ModelCatalogEntry
-  selected: boolean
-  onSelect: () => void
-  models: ReturnType<typeof useModelManager>
-  hardware: HardwareProbeResult | null
-}
-
-function ModelRow({
-  entry,
-  selected,
-  onSelect,
-  models,
-  hardware
-}: ModelRowProps): React.JSX.Element {
-  const installed = models.installed.some((m) => m.modelId === entry.id)
-  const progress = models.progress[entry.id]
-  const busy = progress?.state === 'downloading' || progress?.state === 'resolving'
-  const pct =
-    progress?.totalBytes && progress.totalBytes > 0
-      ? Math.min(100, Math.round((progress.receivedBytes / progress.totalBytes) * 100))
-      : null
-  // Real disk cost is the download plus the engine's caches (see modelRequirements.ts).
-  const totalDiskNeeded = requiredDiskBytes(entry.approxSizeBytes)
-  // hardware === null means "still probing" (can take seconds on Windows): show nothing rather than a false all-clear.
-  const requirements = hardware ? checkModelRequirements(entry, hardware, { installed }) : null
-  const blocked = !installed && !busy && (requirements?.blockers.length ?? 0) > 0
-
-  return (
-    <label className="settings-screen__radio">
-      <input type="radio" name="model" checked={selected} onChange={onSelect} />
-      <div className="settings-screen__model-row">
-        <div>
-          <span className="settings-screen__radio-title">
-            {entry.label}, {MODEL_TAGLINES[entry.id]}
-          </span>
-          <span className="settings-screen__radio-desc">
-            {progress?.state === 'error' && installed
-              ? 'Installed'
-              : modelStateLabel(progress?.state ?? 'idle')}{' '}
-            · ~{formatBytes(totalDiskNeeded)} on disk
-            {busy && pct !== null ? ` · ${pct}%` : ''}
-          </span>
-          {busy && (
-            <div className="settings-screen__progress-track">
-              <div className="settings-screen__progress-fill" style={{ width: `${pct ?? 8}%` }} />
-            </div>
-          )}
-          {progress?.state === 'error' && progress.error && (
-            <span
-              className="settings-screen__status settings-screen__status--error"
-              title={progress.detail}
-            >
-              {progress.error}
-            </span>
-          )}
-          {requirements?.blockers.map((blocker) => (
-            <span key={blocker} className="settings-screen__status settings-screen__status--error">
-              {blocker}
-            </span>
-          ))}
-          {requirements?.notes.map((note) => (
-            <span key={note} className="settings-screen__hint">
-              {note}
-            </span>
-          ))}
-        </div>
-        <div className="settings-screen__model-actions">
-          {!installed && !busy && (
-            <button
-              type="button"
-              disabled={blocked}
-              title={blocked ? requirements?.blockers.join(' ') : undefined}
-              onClick={(e) => {
-                e.preventDefault()
-                models.download(entry.id)
-              }}
-            >
-              Download
-            </button>
-          )}
-          {busy && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.preventDefault()
-                models.cancelDownload(entry.id)
-              }}
-            >
-              Cancel
-            </button>
-          )}
-          {installed && !busy && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.preventDefault()
-                models.remove(entry.id)
-              }}
-            >
-              Delete
-            </button>
-          )}
-        </div>
-      </div>
-    </label>
-  )
-}
 
 /**
  * One labelled on/off row. The wrapping <label> is load-bearing: <button> is labelable, so clicking the row's text toggles
@@ -184,9 +41,6 @@ export function SettingsScreen({
   const { settings, saveError, update, addVocabularyWord, removeVocabularyWord, updateHotkey } =
     useSettings()
   const updateStatus = useUpdateStatus()
-  const models = useModelManager()
-  const backendStatus = useBackendStatus()
-  const hardware = useHardwareInfo()
   const inputDevices = useAudioInputDevices()
   const [vocabHeard, setVocabHeard] = useState('')
   const [vocabWanted, setVocabWanted] = useState('')
@@ -302,44 +156,6 @@ export function SettingsScreen({
         >
           {saveError}
         </p>
-      )}
-
-      <div className="settings-screen__group">
-        <h2>Model</h2>
-        {/* First run: nothing else says a model download is required, and Blurt can't transcribe until it's done. */}
-        {models.installed.length === 0 && (
-          <p className="settings-screen__hint settings-screen__hint--callout">
-            Download a model to start dictating.
-          </p>
-        )}
-        <div className="settings-screen__radio-group">
-          {MODEL_CATALOG.map((entry) => (
-            <ModelRow
-              key={entry.id}
-              entry={entry}
-              selected={settings.modelId === entry.id}
-              onSelect={() => void update({ modelId: entry.id })}
-              models={models}
-              hardware={hardware}
-            />
-          ))}
-        </div>
-      </div>
-
-      {/* Read-only: nothing to choose (see Accelerator in shared/types.ts). Shows only what the running engine reported, never a guess from a setting. */}
-      {backendStatus.effectiveAccelerator && (
-        <div className="settings-screen__group">
-          {/* Plain markup, not a toggle-row: no control to label (and a <p> inside a <span> is invalid). */}
-          <div className="settings-screen__engine">
-            <strong>
-              Running on {backendStatus.effectiveAccelerator === 'gpu' ? 'GPU' : 'CPU'}
-            </strong>
-            {/* Says what is true, not why: a CPU result also follows a GPU sidecar dying (see canRetryGpuFallbackOnCpu), and the fallback lasts until a restart. */}
-            {backendStatus.effectiveAccelerator === 'cpu' && (
-              <p className="settings-screen__hint">Restart Blurt to try the GPU again.</p>
-            )}
-          </div>
-        </div>
       )}
 
       <div className="settings-screen__group">

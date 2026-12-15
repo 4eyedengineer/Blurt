@@ -8,7 +8,7 @@ vi.mock('../log', () => ({
 }))
 
 import { log } from '../log'
-import { downloadFile } from './downloadFile'
+import { downloadFile, STALL_TIMEOUT_MS } from './downloadFile'
 
 /** A body delivered as the given chunks, with the Content-Length the caller says (omit it for none). */
 function chunked(chunks: string[], headers: Record<string, string> = {}, status = 200): Response {
@@ -205,6 +205,193 @@ describe('downloadFile', () => {
       /ENOSPC/
     )
     expect(loggedErrors()).toMatch(/download: out of disk space writing .*file\.bin\.part/)
+  })
+
+  // A drive that filled mid-download must not stay full because of the half-file this left behind.
+  it('deletes the .part when the disk fills, so the drive is not left full', async () => {
+    const stream = new ReadableStream({
+      start(c) {
+        c.enqueue(new TextEncoder().encode('HELLO'))
+        c.error(new Error('ENOSPC: no space left on device, write'))
+      }
+    })
+    fetchMock.mockResolvedValue(new Response(stream, { headers: { 'content-length': '11' } }))
+
+    await expect(downloadFile({ url: 'https://example.test/f', destination })).rejects.toThrow(
+      /ENOSPC/
+    )
+
+    expect(existsSync(`${destination}.part`)).toBe(false)
+    expect(existsSync(destination)).toBe(false)
+  })
+
+  it('recognises a full drive by its error code too, and deletes a resumed .part as well', async () => {
+    mkdirSync(join(dir, 'nested'), { recursive: true })
+    writeFileSync(`${destination}.part`, 'HELLO ')
+    const stream = new ReadableStream({
+      start(c) {
+        c.error(Object.assign(new Error('write failed'), { code: 'ENOSPC' }))
+      }
+    })
+    fetchMock.mockResolvedValue(
+      new Response(stream, { status: 206, headers: { 'content-length': '5' } })
+    )
+
+    await expect(downloadFile({ url: 'https://example.test/f', destination })).rejects.toThrow(
+      'write failed'
+    )
+
+    expect(existsSync(`${destination}.part`)).toBe(false)
+  })
+
+  it('keeps the .part for any other mid-download failure', async () => {
+    // Errors on the second read, after the first chunk was delivered and written.
+    let reads = 0
+    const stream = new ReadableStream(
+      {
+        pull(c) {
+          if (reads++ === 0) c.enqueue(new TextEncoder().encode('HELLO '))
+          else c.error(new Error('connection reset'))
+        }
+      },
+      { highWaterMark: 0 }
+    )
+    fetchMock.mockResolvedValue(new Response(stream, { headers: { 'content-length': '11' } }))
+
+    await expect(downloadFile({ url: 'https://example.test/f', destination })).rejects.toThrow(
+      'connection reset'
+    )
+
+    expect(readFileSync(`${destination}.part`, 'utf8')).toBe('HELLO ')
+  })
+
+  describe('when no bytes arrive', () => {
+    it('gives up with a clear error, and keeps the .part to resume from', async () => {
+      // Sends a little, then goes quiet without closing: the connection looks alive.
+      const stream = new ReadableStream({
+        start(c) {
+          c.enqueue(new TextEncoder().encode('HELLO '))
+        }
+      })
+      fetchMock.mockResolvedValue(new Response(stream, { headers: { 'content-length': '11' } }))
+
+      await expect(
+        downloadFile({ url: 'https://example.test/f', destination, stallTimeoutMs: 40 })
+      ).rejects.toThrow(/Download stalled \(no data for/)
+
+      expect(readFileSync(`${destination}.part`, 'utf8')).toBe('HELLO ')
+      expect(existsSync(destination)).toBe(false)
+    })
+
+    it('gives up on a server that never answers, even if fetch ignores the abort', async () => {
+      fetchMock.mockImplementation(() => new Promise(() => {}))
+
+      await expect(
+        downloadFile({ url: 'https://example.test/f', destination, stallTimeoutMs: 40 })
+      ).rejects.toThrow(/Download stalled/)
+    })
+
+    it('aborts the request it made, so the socket is released', async () => {
+      fetchMock.mockImplementation(() => new Promise(() => {}))
+
+      await expect(
+        downloadFile({ url: 'https://example.test/f', destination, stallTimeoutMs: 40 })
+      ).rejects.toThrow()
+
+      expect((fetchMock.mock.calls[0][1] as RequestInit).signal?.aborted).toBe(true)
+    })
+
+    it('times the gap between chunks, not the whole download', async () => {
+      // Five chunks 25ms apart take 125ms in all - longer than the 80ms limit, never silent for it.
+      let sent = 0
+      const stream = new ReadableStream(
+        {
+          async pull(c) {
+            if (sent === 5) return c.close()
+            await new Promise((resolve) => setTimeout(resolve, 25))
+            sent++
+            c.enqueue(new TextEncoder().encode('AB'))
+          }
+        },
+        { highWaterMark: 0 }
+      )
+      fetchMock.mockResolvedValue(new Response(stream, { headers: { 'content-length': '10' } }))
+
+      const size = await downloadFile({
+        url: 'https://example.test/f',
+        destination,
+        stallTimeoutMs: 80
+      })
+
+      expect(size).toBe(10)
+    })
+
+    it('is a minute by default', () => {
+      expect(STALL_TIMEOUT_MS).toBe(60_000)
+    })
+  })
+
+  describe('expectedSize', () => {
+    it('installs a file of exactly that size', async () => {
+      fetchMock.mockResolvedValue(chunked(['HELLO ', 'WORLD'], lengthOf('HELLO WORLD')))
+
+      await downloadFile({ url: 'https://example.test/f', destination, expectedSize: 11 })
+
+      expect(readFileSync(destination, 'utf8')).toBe('HELLO WORLD')
+    })
+
+    it('refuses a server that declares another length before reading its body, and drops the .part', async () => {
+      mkdirSync(join(dir, 'nested'), { recursive: true })
+      writeFileSync(`${destination}.part`, 'OLD')
+      const cancelled = vi.fn()
+      const stream = new ReadableStream({ cancel: cancelled })
+      fetchMock.mockResolvedValue(
+        new Response(stream, { status: 206, headers: { 'content-length': '500' } })
+      )
+
+      await expect(
+        downloadFile({ url: 'https://example.test/f', destination, expectedSize: 11 })
+      ).rejects.toThrow('Download is 503 bytes, expected 11')
+
+      expect(existsSync(`${destination}.part`)).toBe(false)
+      expect(existsSync(destination)).toBe(false)
+      expect(loggedErrors()).toMatch(/is 503 bytes, expected 11 - refused/)
+    })
+
+    // The case with no Content-Length to check against in advance.
+    it('deletes the file and throws when the finished size is not the one expected', async () => {
+      fetchMock.mockResolvedValue(chunked(['HELLO WORLD!']))
+
+      await expect(
+        downloadFile({ url: 'https://example.test/f', destination, expectedSize: 11 })
+      ).rejects.toThrow('Download is 12 bytes, expected 11')
+
+      expect(existsSync(destination)).toBe(false)
+      expect(existsSync(`${destination}.part`)).toBe(false)
+      expect(loggedErrors()).toMatch(/is 12 bytes, expected 11 - deleted/)
+    })
+
+    it('leaves an existing file alone when the new download is the wrong size', async () => {
+      fetchMock.mockResolvedValueOnce(chunked(['GOOD FILE!!'], lengthOf('GOOD FILE!!')))
+      await downloadFile({ url: 'https://example.test/f', destination, expectedSize: 11 })
+
+      fetchMock.mockResolvedValueOnce(chunked(['BAD']))
+      await expect(
+        downloadFile({ url: 'https://example.test/f', destination, expectedSize: 11 })
+      ).rejects.toThrow()
+
+      expect(readFileSync(destination, 'utf8')).toBe('GOOD FILE!!')
+    })
+
+    it('counts a resumed .part towards the size', async () => {
+      mkdirSync(join(dir, 'nested'), { recursive: true })
+      writeFileSync(`${destination}.part`, 'HELLO ')
+      fetchMock.mockResolvedValue(chunked(['WORLD'], { 'content-length': '5' }, 206))
+
+      await downloadFile({ url: 'https://example.test/f', destination, expectedSize: 11 })
+
+      expect(readFileSync(destination, 'utf8')).toBe('HELLO WORLD')
+    })
   })
 
   describe('progress', () => {

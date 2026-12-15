@@ -19,7 +19,7 @@ import {
 
 describe('request builders', () => {
   it('omits the vocabulary hint when there is no custom vocabulary', () => {
-    const req = buildCleanupRequest({ model: 'gemma-4-e2b', text: 'hello' })
+    const req = buildCleanupRequest({ model: 'e2b', text: 'hello' })
     const system = req.messages[0]
     expect(system.role).toBe('system')
     expect(system.content).not.toContain('Spell these terms')
@@ -27,7 +27,7 @@ describe('request builders', () => {
 
   it('appends the custom vocabulary as spelling guidance for text, not audio', () => {
     const req = buildCleanupRequest({
-      model: 'gemma-4-e2b',
+      model: 'e2b',
       text: 'hello',
       vocabulary: ['Kubernetes', 'LiteRT']
     })
@@ -67,7 +67,7 @@ describe('request builders', () => {
     // warm a path with no callers. Asserted rather than just deleted so a
     // future "warmup should probably include audio" instinct trips a test
     // that explains why it should not.
-    const req = buildWarmupRequest('gemma-4-e2b')
+    const req = buildWarmupRequest('e2b')
     expect(req.stream).toBe(false)
     expect(req.messages).toHaveLength(1)
     expect(req.messages[0].content).toBe('Hi')
@@ -321,6 +321,18 @@ describe('cleanup prompt after the recogniser change', () => {
    * catch explanation drifting back in, and should only ever be raised
    * deliberately.
    */
+  /**
+   * Choosing which version of a self-correction was meant is a guess about the speaker, and the
+   * contract check (cleanupContract.ts) refuses a reply that drops a word said, so the prompt
+   * asks only for what the check allows.
+   */
+  it('asks only for edits the contract check allows', () => {
+    const s = system()
+    expect(s).not.toMatch(/self-correction|false start|corrected version/i)
+    expect(s).toMatch(/filler sounds/i)
+    expect(s).toMatch(/repeated by accident/i)
+  })
+
   it('stays short enough to be read as instructions rather than prose', () => {
     expect(system().length).toBeLessThan(1000)
   })
@@ -342,6 +354,6 @@ describe('cleanup prompt after the recogniser change', () => {
   it('still asks for the disfluency removal that is the actual job', () => {
     const s = system()
     expect(s).toMatch(/filler/i)
-    expect(s).toMatch(/false start/i)
+    expect(s).toMatch(/repeated by accident/i)
   })
 })

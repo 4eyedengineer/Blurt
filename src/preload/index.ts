@@ -6,15 +6,7 @@ import type {
   TransformMode,
   AudioChunkPayload
 } from '../shared/backend'
-import type {
-  ModelId,
-  NewDictationEntry,
-  PasteOutcome,
-  PushToTalkStatus,
-  Settings
-} from '../shared/types'
-import type { InstalledModelInfo, ModelDownloadProgress } from '../shared/models'
-import type { HardwareProbeResult } from '../shared/hardware'
+import type { NewDictationEntry, PasteOutcome, PushToTalkStatus, Settings } from '../shared/types'
 import type { UpdateStatus } from '../shared/updater'
 
 /**
@@ -87,18 +79,6 @@ const hotkeyApi = {
     subscribe(IPC.hotkey.toggleRecording, listener)
 }
 
-const modelsApi = {
-  list: (): Promise<{ installed: InstalledModelInfo[]; progress: ModelDownloadProgress[] }> =>
-    ipcRenderer.invoke(IPC.models.list),
-  download: (modelId: ModelId): Promise<void> => ipcRenderer.invoke(IPC.models.download, modelId),
-  cancelDownload: (modelId: ModelId): Promise<void> =>
-    ipcRenderer.invoke(IPC.models.cancelDownload, modelId),
-  remove: (modelId: ModelId): Promise<void> => ipcRenderer.invoke(IPC.models.remove, modelId),
-  getHardware: (): Promise<HardwareProbeResult> => ipcRenderer.invoke(IPC.models.hardware),
-  onProgress: (listener: (progress: ModelDownloadProgress) => void): (() => void) =>
-    subscribe(IPC.models.progress, listener)
-}
-
 const pushToTalkApi = {
   getStatus: (): Promise<PushToTalkStatus> => ipcRenderer.invoke(IPC.pushToTalk.getStatus),
   /** macOS only in effect: raises the Accessibility prompt, re-checks and returns the status. */
@@ -149,7 +129,6 @@ const api = {
   history: historyApi,
   settings: settingsApi,
   hotkey: hotkeyApi,
-  models: modelsApi,
   pushToTalk: pushToTalkApi,
   overlay: overlayApi,
   update: updateApi,

@@ -36,6 +36,10 @@
   background: var(--color-danger);
 }
 
+.overlay-app__dot--waiting {
+  background: var(--color-text-faint);
+}
+
 .overlay-app__dot--pulse {
   animation: overlay-pulse 1.1s ease-in-out infinite;
 }

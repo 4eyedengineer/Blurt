@@ -14,7 +14,7 @@ function escapeHtml(s: string): string {
     .replace(/"/g, '&quot;')
 }
 
-function renderHtml(steps: SetupStepDef[]): string {
+export function renderHtml(steps: SetupStepDef[]): string {
   const stepItems = steps
     .map(
       (step) =>
@@ -55,6 +55,7 @@ function renderHtml(steps: SetupStepDef[]): string {
   ul#steps li[data-state="active"] .mark { border-color: #5b9dff; background: #5b9dff44; }
   ul#steps li[data-state="done"] { color: #e6e8ec; }
   ul#steps li[data-state="done"] .mark { border-color: #3ecf6a; background: #3ecf6a; }
+  ul#steps li[data-state="error"] { color: #ffb4b0; }
   ul#steps li[data-state="error"] .mark { border-color: #ef5350; background: #ef5350; }
   #log-details summary {
     cursor: pointer; color: #9aa1ac; font-size: 12px;
@@ -72,6 +73,14 @@ function renderHtml(steps: SetupStepDef[]): string {
     background: #ef535022; color: #ffb4b0;
   }
   #error.visible { display: block; }
+  #error .actions { display: flex; gap: 8px; margin-top: 12px; }
+  #error button {
+    font: inherit; padding: 6px 14px; border-radius: 6px; cursor: pointer;
+    border: 1px solid #ef5350; background: #ef5350; color: #111318;
+  }
+  #error button.secondary { background: transparent; color: #ffb4b0; }
+  #error button:disabled { opacity: 0.5; cursor: default; }
+  #error button:focus-visible { outline: 2px solid #e6e8ec; outline-offset: 2px; }
 </style>
 </head>
 <body>
@@ -82,7 +91,13 @@ function renderHtml(steps: SetupStepDef[]): string {
     <summary>Show details</summary>
     <div id="log"></div>
   </details>
-  <div id="error"></div>
+  <div id="error">
+    <div id="error-message"></div>
+    <div class="actions">
+      <button id="retry" type="button">Try again</button>
+      <button id="close" type="button" class="secondary" title="Quit Blurt">Close</button>
+    </div>
+  </div>
   <script>
     window.__setStep = function (id, state) {
       var el = document.getElementById('step-' + id);
@@ -96,11 +111,32 @@ function renderHtml(steps: SetupStepDef[]): string {
       log.scrollTop = log.scrollHeight;
     };
     window.__showFatalError = function (message) {
-      var box = document.getElementById('error');
-      box.textContent = message + ' (Close this window to quit.)';
-      box.classList.add('visible');
+      document.getElementById('error-message').textContent = message;
+      document.getElementById('error').classList.add('visible');
       var d = document.getElementById('log-details');
       if (d) d.open = true;
+      var retry = document.getElementById('retry');
+      retry.disabled = false;
+      document.getElementById('close').disabled = false;
+      retry.focus();
+    };
+    // Settles with the button the user presses; main waits on it (there is no IPC from this page).
+    window.__waitForChoice = function () {
+      return new Promise(function (resolve) {
+        function choose(choice) {
+          document.getElementById('retry').disabled = true;
+          document.getElementById('close').disabled = true;
+          resolve(choice);
+        }
+        document.getElementById('retry').onclick = function () { choose('retry'); };
+        document.getElementById('close').onclick = function () { choose('close'); };
+      });
+    };
+    // Back to setting up: every step pending, the failure hidden, the log kept.
+    window.__reset = function () {
+      var items = document.querySelectorAll('#steps li');
+      for (var i = 0; i < items.length; i++) items[i].setAttribute('data-state', 'pending');
+      document.getElementById('error').classList.remove('visible');
     };
   </script>
 </body>
@@ -131,11 +167,6 @@ export class SetupWindow {
       .then(() => undefined)
   }
 
-  /** Fires when the user closes the window; only meaningful on the error path, where main/index.ts quits. */
-  onClosed(callback: () => void): void {
-    this.window.on('closed', callback)
-  }
-
   private async run(script: string): Promise<void> {
     await this.ready
     if (this.window.isDestroyed()) return
@@ -154,13 +185,47 @@ export class SetupWindow {
     return this.run(`window.__appendLog(${JSON.stringify(line)})`)
   }
 
-  /** Setup failed: the log is the only explanation, so grow the window to fit it (the page force-opens it). */
+  /** Setup failed: shows why, with Try again and Close, and grows the window to fit the log (the page force-opens it). */
   showFatalError(message: string): Promise<void> {
     if (!this.window.isDestroyed()) {
       this.window.setContentSize(560, 560)
       this.window.center()
     }
     return this.run(`window.__showFatalError(${JSON.stringify(message)})`)
+  }
+
+  /**
+   * Resolves once the user presses Try again ('retry') or leaves ('close': the Close button, or
+   * the window's own close box). The Close button closes the window here, so either way it is gone
+   * when this says 'close'.
+   */
+  waitForChoice(): Promise<'retry' | 'close'> {
+    return new Promise((resolve) => {
+      if (this.window.isDestroyed()) return resolve('close')
+      const onClosed = (): void => resolve('close')
+      this.window.once('closed', onClosed)
+      void this.ready
+        .then(() => this.window.webContents.executeJavaScript('window.__waitForChoice()'))
+        .then(
+          (choice: unknown) => {
+            if (choice === 'retry') {
+              this.window.removeListener('closed', onClosed)
+              resolve('retry')
+            } else {
+              resolve('close')
+              this.close()
+            }
+          },
+          // The page went away mid-wait, which is the window closing.
+          () => resolve('close')
+        )
+    })
+  }
+
+  /** Ready for another attempt: steps back to pending, the failure hidden. */
+  async reset(): Promise<void> {
+    await this.appendLog('--- Trying again ---')
+    await this.run('window.__reset()')
   }
 
   close(): void {

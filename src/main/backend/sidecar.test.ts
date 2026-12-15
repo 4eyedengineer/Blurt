@@ -617,7 +617,7 @@ describe('parsePortLine', () => {
 
 describe('isDiskFullFailure', () => {
   it.each([
-    ['Node', "ENOSPC: no space left on device, write '/models/gemma-4-e2b.litertlm.part'"],
+    ['Node', "ENOSPC: no space left on device, write '/models/e2b/model.litertlm.part'"],
     ['Python', 'OSError: [Errno 28] No space left on device'],
     ['Windows', 'OSError: There is not enough space on the disk']
   ])('recognises the %s wording', (_source, text) => {

@@ -321,6 +321,21 @@ describe('useOverlayPushToTalk - a release before capture is live', () => {
 })
 
 describe('useOverlayPushToTalk - a normal hold', () => {
+  it('shows the hold live only from the first chunk, with the ready tone', async () => {
+    const m = mount()
+    handlers.start()
+    await settle()
+    m.rerender()
+    expect(m.state().phase).toBe('recording')
+    expect(m.state().live).toBe(false)
+    expect(playReadyTone).not.toHaveBeenCalled()
+
+    capture.onChunk?.(chunk())
+    m.rerender()
+    expect(m.state().live).toBe(true)
+    expect(playReadyTone).toHaveBeenCalledTimes(1)
+  })
+
   it('feeds the live session and fires the ready tone once', async () => {
     const m = mount()
     await startHold(m)

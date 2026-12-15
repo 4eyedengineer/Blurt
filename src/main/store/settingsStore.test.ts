@@ -56,7 +56,7 @@ describe('SettingsStore - defaults inside nested objects', () => {
    */
   it('loads a settings.json that still has the removed sidecar settings', () => {
     writeSettings({
-      modelId: 'gemma-4-e4b',
+      modelId: 'gemma-4-e2b',
       runInBackground: false,
       sidecar: {
         mode: 'external',
@@ -68,10 +68,29 @@ describe('SettingsStore - defaults inside nested objects', () => {
 
     const settings = new SettingsStore(dir).get()
 
-    expect(settings.modelId).toBe('gemma-4-e4b')
     expect(settings.runInBackground).toBe(false)
     expect(settings.hotkey).toBe(DEFAULT_SETTINGS.hotkey)
     expect(settings).not.toHaveProperty('sidecar')
+    expect(settings).not.toHaveProperty('modelId')
+  })
+
+  /**
+   * Blurt used to let the user pick a model, and every settings.json from then
+   * carries `"modelId": "gemma-4-e2b"`. There is one model now: the key loads
+   * as if it were not there, and the next write drops it from the file.
+   */
+  it('ignores the removed modelId, and stops writing it back', () => {
+    writeSettings({ modelId: 'gemma-4-e2b', runInBackground: false })
+    const store = new SettingsStore(dir)
+
+    expect(store.get()).not.toHaveProperty('modelId')
+    expect(store.get().runInBackground).toBe(false)
+
+    store.update({ autoCopyOnCleanup: true })
+    const onDisk = JSON.parse(readFileSync(filePath, 'utf-8'))
+    expect(onDisk).not.toHaveProperty('modelId')
+    expect(onDisk.runInBackground).toBe(false)
+    expect(onDisk.autoCopyOnCleanup).toBe(true)
   })
 
   it('leaves a fresh install on the defaults', () => {

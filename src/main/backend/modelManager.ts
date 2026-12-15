@@ -1,140 +1,86 @@
-import {
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  renameSync,
-  rmdirSync,
-  rmSync,
-  statSync,
-  unlinkSync
-} from 'fs'
-import { join } from 'path'
-import { EventEmitter } from 'events'
-import type { ModelId } from '../../shared/types'
-import {
-  MODEL_CATALOG,
-  getCatalogEntry,
-  type InstalledModelInfo,
-  type ModelDownloadProgress,
-  type ModelDownloadState
-} from '../../shared/models'
-import { DISK_FULL_MESSAGE, isDiskFullFailure } from './sidecar'
-import { downloadFile } from './downloadFile'
+import { existsSync, mkdirSync } from 'fs'
+import { dirname, join } from 'path'
 import { log } from '../log'
-import { probeHardware } from '../hardware/hardwareProbe'
-import { checkModelRequirements } from '../../shared/modelRequirements'
-import type { HardwareProbeResult } from '../../shared/hardware'
-
-interface HfSibling {
-  rfilename: string
-}
-
-interface HfModelInfo {
-  siblings?: HfSibling[]
-}
-
-/** How much of a failed child process's stderr to keep - see `tailOfOutput`. */
-export const CHILD_STDERR_KEEP_CHARS = 600
-
-/** Total time `removeWithRetry` will keep trying before giving up. */
-const REMOVE_RETRY_BUDGET_MS = 3000
-const REMOVE_RETRY_INTERVAL_MS = 150
-
-/** Download states in which a writer owns the model's files - `download()` refuses to start a second one. */
-const ACTIVE_STATES: ReadonlySet<ModelDownloadState> = new Set(['resolving', 'downloading'])
+import { assertFreeSpace, partBytes, type FreeBytesFn } from './diskSpace'
+import { downloadFile } from './downloadFile'
+import { pruneLegacyModels } from './legacyModels'
 
 /**
- * Deletes a file or tree, retrying briefly while it is locked: `stopAndWait` is bounded, and Windows
- * holds the memory-mapped model until the child actually exits, so a delete can still race that exit.
- * Returns false if it never succeeded, so the caller does not report a deletion that did not happen.
+ * The one language model: Gemma 4 E2B from the ungated `litert-community` HuggingFace mirror. The
+ * file is named exactly: the repo also holds web, NPU and phone-chip builds of the same model, and
+ * a rename should fail the download loudly rather than fetch one of those.
  */
-async function removeWithRetry(path: string): Promise<boolean> {
-  const deadline = Date.now() + REMOVE_RETRY_BUDGET_MS
-  let lastError = ''
-  for (;;) {
-    try {
-      rmSync(path, { recursive: true, force: true })
-      log.info(`model: removed ${path}`)
-      return true
-    } catch (err) {
-      lastError = err instanceof Error ? err.message : String(err)
-      if (!existsSync(path)) return true
-      if (Date.now() >= deadline) {
-        log.error(`model: gave up removing ${path} after ${REMOVE_RETRY_BUDGET_MS}ms: ${lastError}`)
-        return false
-      }
-      await new Promise((resolve) => setTimeout(resolve, REMOVE_RETRY_INTERVAL_MS))
-    }
-  }
-}
+export const MODEL_REPO = 'litert-community/gemma-4-E2B-it-litert-lm'
 
-/** The LAST `CHILD_STDERR_KEEP_CHARS` characters, not the first: a Python traceback puts what went wrong on its final line. */
-export function tailOfOutput(output: string): string {
-  const trimmed = output.trim()
-  if (trimmed.length <= CHILD_STDERR_KEEP_CHARS) return trimmed
-  return `...${trimmed.slice(-CHILD_STDERR_KEEP_CHARS)}`
+/**
+ * The commit of `MODEL_REPO` the download is pinned to, not `main`: a re-upload there would change
+ * what every new install runs, unseen. It serves exactly `MODEL_BYTES` bytes, sha256
+ * 181938105e0eefd105961417e8da75903eacda102c4fce9ce90f50b97139a63c (checked when pinned, not at
+ * runtime). Moving to a newer build means changing this, the size, and the tests together.
+ */
+export const MODEL_REVISION = '0cf3bf1bda4b23e529296ca85ea8ba97807e027c'
+export const MODEL_URL = `https://huggingface.co/${MODEL_REPO}/resolve/${MODEL_REVISION}/gemma-4-E2B-it.litertlm`
+
+/**
+ * Directory name under `models/` holding the file, the `BLURT_EAGER_MODEL_ID` the sidecar loads at
+ * startup, and the exact `model` field sent on every `/v1/chat/completions` request.
+ */
+export const MODEL_ALIAS = 'e2b'
+
+/**
+ * What `MODEL_URL` serves, exactly. A download of any other length is deleted rather than
+ * installed, and it is the progress denominator and the free space the download asks for. Size
+ * stands in for a hash: hashing 2.6 GB at startup is not worth it, and the revision is immutable.
+ */
+export const MODEL_BYTES = 2_588_147_712
+
+export interface ModelManagerOptions {
+  /** Overrides `MODEL_BYTES`; tests only, so they need not serve 2.6 GB. */
+  expectedBytes?: number
+  /** Overrides the real free-space probe; tests only. */
+  freeBytes?: FreeBytesFn
 }
 
 /**
- * Downloads `.litertlm` models from the ungated `litert-community/*` HuggingFace mirrors straight to
- * where the engine reads them (`<userData>/litert-lm-home/models/<alias>/model.litertlm`), so a
- * multi-GB model is stored once and "installed" is an existence check. The repo's filename is
- * resolved via the HF API at download time, since maintainers rename files.
+ * Downloads the language model straight to where the engine reads it
+ * (`<userData>/litert-lm-home/models/e2b/model.litertlm`), so the multi-GB file is stored once and
+ * "installed" is an existence check. Like `RecognizerManager`, it is fetched once, automatically,
+ * as a startup step of `BackendController.rebuild`: there is nothing for the user to choose,
+ * start, or delete. `pruneLegacyModels()` clears out the model files older Blurts left behind.
  */
-export class ModelManager extends EventEmitter {
-  private readonly modelsDir: string
+export class ModelManager {
   private readonly litertLmDir: string
-  private readonly progress = new Map<ModelId, ModelDownloadProgress>()
-  private readonly abortControllers = new Map<ModelId, AbortController>()
-  /** Injectable so tests need no PowerShell or real host RAM/disk (see hardwareProbe.ts). */
-  private readonly probeHardware: (modelsDir: string) => Promise<HardwareProbeResult>
+  private readonly modelPath: string
+  private readonly expectedBytes: number
+  private readonly freeBytes: FreeBytesFn | undefined
+  /** In-flight download, so two callers (a rebuild and a retry, say) share one fetch instead of racing on the same .part file. */
+  private inFlight: Promise<void> | null = null
+  /** Every caller waiting on `inFlight`, so each still hears its progress. */
+  private readonly listeners = new Set<(percent: number) => void>()
 
   constructor(
-    userDataDir: string,
-    probeHardwareFn: (modelsDir: string) => Promise<HardwareProbeResult> = probeHardware
+    private readonly userDataDir: string,
+    options: ModelManagerOptions = {}
   ) {
-    super()
     this.litertLmDir = join(userDataDir, 'litert-lm-home')
-    this.modelsDir = join(this.litertLmDir, 'models')
-    this.probeHardware = probeHardwareFn
-    mkdirSync(this.modelsDir, { recursive: true })
-    this.migrateLegacyModels(join(userDataDir, 'models'))
+    const modelsDir = join(this.litertLmDir, 'models')
+    this.modelPath = join(modelsDir, MODEL_ALIAS, 'model.litertlm')
+    this.expectedBytes = options.expectedBytes ?? MODEL_BYTES
+    this.freeBytes = options.freeBytes
+    mkdirSync(modelsDir, { recursive: true })
   }
 
-  /** One-time move off the old layout (`<userData>/models/<id>.litertlm`). Delete this in a later release. */
-  private migrateLegacyModels(legacyDir: string): void {
-    const cleaned = (what: string): void => log.info(`model: legacy cleanup: ${what}`)
-    try {
-      for (const { id } of MODEL_CATALOG) {
-        const legacy = join(legacyDir, `${id}.litertlm`)
-        const engine = this.finalPath(id)
-        if (existsSync(legacy)) {
-          if (existsSync(engine) && statSync(engine).size === statSync(legacy).size) {
-            unlinkSync(legacy)
-            cleaned(`deleted ${legacy}, ${engine} is a full copy`)
-          } else {
-            mkdirSync(this.modelDir(id), { recursive: true })
-            renameSync(legacy, engine)
-            cleaned(`moved ${legacy} to ${engine}`)
-          }
-        }
-        if (existsSync(`${legacy}.part`)) {
-          unlinkSync(`${legacy}.part`)
-          cleaned(`deleted ${legacy}.part`)
-        }
-      }
-      if (existsSync(legacyDir) && readdirSync(legacyDir).length === 0) {
-        rmdirSync(legacyDir)
-        cleaned(`removed empty ${legacyDir}`)
-      }
-    } catch (err) {
-      log.error(`model: legacy cleanup failed: ${err instanceof Error ? err.message : String(err)}`)
-    }
-  }
-
-  /** The directory model files live under; its free space is checked before a download (see `download`). */
-  getModelsDir(): string {
-    return this.modelsDir
+  /**
+   * Clears out the model files older Blurts left behind (see `pruneLegacyModels`). Called once at
+   * startup, by the primary instance only, before `isInstalled` is asked: a legacy download may be
+   * moved into place instead of fetched again.
+   */
+  pruneLegacyModels(): void {
+    pruneLegacyModels({
+      userDataDir: this.userDataDir,
+      engineFile: this.modelPath,
+      modelBytes: this.expectedBytes
+    })
   }
 
   /** The `LITERT_LM_DIR` the sidecar is pointed at (passed to `litert-lm serve` as an env var). */
@@ -142,168 +88,58 @@ export class ModelManager extends EventEmitter {
     return this.litertLmDir
   }
 
-  /** Everything the engine keeps for one model: the weights and its caches. */
-  private modelDir(modelId: ModelId): string {
-    return join(this.modelsDir, getCatalogEntry(modelId).alias)
-  }
-
-  private finalPath(modelId: ModelId): string {
-    return join(this.modelDir(modelId), 'model.litertlm')
-  }
-
-  getInstalledModelPath(modelId: ModelId): string | null {
-    const path = this.finalPath(modelId)
-    return existsSync(path) ? path : null
-  }
-
-  listInstalled(): InstalledModelInfo[] {
-    return MODEL_CATALOG.filter((entry) => existsSync(this.finalPath(entry.id))).map((entry) => ({
-      modelId: entry.id,
-      filePath: this.finalPath(entry.id),
-      sizeBytes: statSync(this.finalPath(entry.id)).size
-    }))
-  }
-
-  getProgress(modelId: ModelId): ModelDownloadProgress {
-    const tracked = this.progress.get(modelId)
-    if (tracked) return tracked
-    const installed = existsSync(this.finalPath(modelId))
-    return {
-      modelId,
-      state: installed ? 'done' : 'idle',
-      receivedBytes: 0,
-      totalBytes: installed ? statSync(this.finalPath(modelId)).size : null
-    }
-  }
-
-  getAllProgress(): ModelDownloadProgress[] {
-    return MODEL_CATALOG.map((entry) => this.getProgress(entry.id))
-  }
-
-  /** Resolves the repo's actual `.litertlm` filename via the HF API. */
-  private async resolveDownloadUrl(modelId: ModelId, signal: AbortSignal): Promise<string> {
-    const entry = getCatalogEntry(modelId)
-    const res = await fetch(`https://huggingface.co/api/models/${entry.repo}`, { signal })
-    if (!res.ok) {
-      throw new Error(`Failed to look up ${entry.repo} on HuggingFace (HTTP ${res.status})`)
-    }
-    const info = (await res.json()) as HfModelInfo
-    const file = (info.siblings ?? []).find(
-      (s) => s.rfilename.endsWith('.litertlm') && !s.rfilename.includes('-web')
-    )
-    if (!file) {
-      throw new Error(`No .litertlm file found in HuggingFace repo ${entry.repo}`)
-    }
-    return `https://huggingface.co/${entry.repo}/resolve/main/${file.rfilename}`
+  /** The file is renamed into place only once complete (see `downloadFile`), so its existence means a whole model. */
+  isInstalled(): boolean {
+    return existsSync(this.modelPath)
   }
 
   /**
-   * Starts (or resumes, if a `.part` file exists - see `downloadFile`) a download straight into the
-   * engine's model directory, emitting 'progress'. Runs the disk/RAM check (modelRequirements.ts)
-   * first: this is the one method that writes model bytes, so the gate lives here to be
-   * un-bypassable by, say, a future auto-download path.
+   * Downloads the model if absent; a no-op existence check otherwise. Called on every rebuild, so
+   * usually instant; a fresh install fetches ~2.6 GB, which the caller reports as a startup step.
+   * A partial `.part` file from an earlier attempt is resumed. Fails before fetching anything when
+   * the drive cannot hold the rest plus a margin (an ENOSPC error), and deletes a file that is not
+   * `MODEL_BYTES` long. `onProgress` gets the whole percent (0-100) each time it changes.
    */
-  async download(modelId: ModelId): Promise<void> {
-    // 'resolving' (hardware probe, HF lookup) also owns the .part file; a second click there used
-    // to start a second writer.
-    if (ACTIVE_STATES.has(this.getProgress(modelId).state)) return
-
-    // Claimed before the first await so a double-click cannot pass the guard during the probe. The
-    // controller goes in with it so Cancel has something to abort, and the probe sits inside the
-    // try so its failure ends in an error state.
-    this.setProgress({ modelId, state: 'resolving', receivedBytes: 0, totalBytes: null })
-    const controller = new AbortController()
-    this.abortControllers.set(modelId, controller)
-
+  async ensureDownloaded(onProgress?: (percent: number) => void): Promise<void> {
+    if (this.isInstalled()) return
+    if (onProgress) this.listeners.add(onProgress)
+    this.inFlight ??= this.downloadModel().finally(() => {
+      this.inFlight = null
+    })
     try {
-      const hardware = await this.probeHardware(this.modelsDir)
-      const requirements = checkModelRequirements(getCatalogEntry(modelId), hardware)
-      if (requirements.blockers.length > 0) {
-        const message = requirements.blockers.join(' ')
-        log.warn(`model: download blocked for ${modelId}: ${message}`)
-        this.setProgress({
-          modelId,
-          state: 'error',
-          receivedBytes: 0,
-          totalBytes: null,
-          error: message
-        })
-        return
-      }
-
-      log.info(`model: download start ${modelId}`)
-      const url = await this.resolveDownloadUrl(modelId, controller.signal)
-      const bytes = await downloadFile({
-        url,
-        destination: this.finalPath(modelId),
-        signal: controller.signal,
-        onProgress: (receivedBytes, totalBytes) =>
-          this.setProgress({ modelId, state: 'downloading', receivedBytes, totalBytes })
-      })
-
-      this.setProgress({ modelId, state: 'done', receivedBytes: bytes, totalBytes: bytes })
-      log.info(`model: download done ${modelId}`)
-    } catch (err) {
-      const prior = this.progress.get(modelId)
-      if (controller.signal.aborted) {
-        log.warn(`model: download cancelled ${modelId}`)
-        this.setProgress({
-          modelId,
-          state: 'cancelled',
-          receivedBytes: prior?.receivedBytes ?? 0,
-          totalBytes: prior?.totalBytes ?? null
-        })
-      } else {
-        const message = err instanceof Error ? err.message : String(err)
-        log.error(`model: download failed ${modelId}: ${message}`)
-        // A full drive is the one failure the user can act on: one line on the row, text as `detail`.
-        const diskFull = isDiskFullFailure(message)
-        this.setProgress({
-          modelId,
-          state: 'error',
-          receivedBytes: prior?.receivedBytes ?? 0,
-          totalBytes: prior?.totalBytes ?? null,
-          error: diskFull ? DISK_FULL_MESSAGE : message,
-          detail: diskFull ? message : undefined
-        })
-      }
+      await this.inFlight
     } finally {
-      this.abortControllers.delete(modelId)
+      if (onProgress) this.listeners.delete(onProgress)
     }
   }
 
-  cancelDownload(modelId: ModelId): void {
-    this.abortControllers.get(modelId)?.abort()
-  }
-
-  /**
-   * Deletes everything the engine keeps for the model: weights, any partial download, and caches
-   * (~1 GB of shaders and weights that otherwise pile up). The caller must stop the sidecar first
-   * (`BackendController.releaseModelFiles`): Windows will not delete a mapped file. A failed
-   * deletion is reported, not swallowed, so Settings never says "not installed" while it is served.
-   */
-  async remove(modelId: ModelId): Promise<void> {
-    this.cancelDownload(modelId)
-    const removed = await removeWithRetry(this.modelDir(modelId))
-    if (!removed) {
-      this.setProgress({
-        modelId,
-        state: 'error',
-        receivedBytes: 0,
-        totalBytes: null,
-        error: 'Blurt could not delete the model files. Restart Blurt and try again.'
+  private async downloadModel(): Promise<void> {
+    log.info('model: download start')
+    try {
+      let lastPercent = -1
+      await assertFreeSpace({
+        dir: dirname(this.modelPath),
+        remainingBytes: this.expectedBytes - partBytes([`${this.modelPath}.part`]),
+        freeBytes: this.freeBytes
       })
-      return
+      await downloadFile({
+        url: MODEL_URL,
+        destination: this.modelPath,
+        expectedSize: this.expectedBytes,
+        onProgress: (received, total) => {
+          const percent = Math.min(
+            100,
+            Math.floor((received / (total ?? this.expectedBytes)) * 100)
+          )
+          if (percent === lastPercent) return
+          lastPercent = percent
+          for (const listener of this.listeners) listener(percent)
+        }
+      })
+      log.info('model: ready')
+    } catch (err) {
+      log.error(`model: download failed: ${err instanceof Error ? err.message : String(err)}`)
+      throw err
     }
-
-    this.setProgress({ modelId, state: 'idle', receivedBytes: 0, totalBytes: null })
-  }
-
-  private setProgress(progress: ModelDownloadProgress): void {
-    this.progress.set(progress.modelId, progress)
-    this.emit('progress', progress)
   }
 }
-
-// Re-exported for convenience so callers don't need a separate import from shared/models.
-export type { ModelDownloadState }

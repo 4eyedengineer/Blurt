@@ -74,7 +74,7 @@ describe('DictateScreen - record button follows the backend', () => {
   })
 
   it('is disabled with no model installed', () => {
-    status = { state: 'error', message: 'No model installed.' }
+    status = { state: 'error', message: 'Model download failed. Retrying…' }
     expect(recordButtonTag(render({ phase: 'idle' }))).toContain('disabled')
   })
 
@@ -99,9 +99,9 @@ describe('DictateScreen - record button follows the backend', () => {
 
 describe('DictateScreen - what an unusable backend says', () => {
   it('shows the short reason, and only that', () => {
-    status = { state: 'error', message: 'No model installed.' }
+    status = { state: 'error', message: 'Model download failed. Retrying…' }
     const markup = render({ phase: 'idle' })
-    expect(markup).toContain('No model installed.')
+    expect(markup).toContain('Model download failed. Retrying…')
   })
 
   /**
@@ -112,13 +112,13 @@ describe('DictateScreen - what an unusable backend says', () => {
   it('never renders the engine detail behind that reason', () => {
     status = {
       state: 'error',
-      message: 'No model installed.',
+      message: 'Model download failed. Retrying…',
       detail:
-        "The selected model (gemma-4-e2b) isn't downloaded yet - install it from Settings first."
+        'Failed to look up litert-community/gemma-4-E2B-it-litert-lm on HuggingFace (HTTP 503)'
     }
     const markup = render({ phase: 'idle' })
-    expect(markup).toContain('No model installed.')
-    expect(markup).not.toContain("isn't downloaded yet")
+    expect(markup).toContain('Model download failed. Retrying…')
+    expect(markup).not.toContain('HuggingFace')
   })
 
   it('says nothing at all while the engine is merely starting', () => {
@@ -130,7 +130,7 @@ describe('DictateScreen - what an unusable backend says', () => {
 describe('DictateScreen - model-backed controls follow the backend', () => {
   it('disables the transform buttons when the engine is unusable', () => {
     const ready = render()
-    status = { state: 'error', message: 'No model installed.' }
+    status = { state: 'error', message: 'Model download failed. Retrying…' }
     const broken = render()
     // Every transform button is live with a transcript and a ready engine,
     // and none of them are once the engine is gone - they all call the model.

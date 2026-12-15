@@ -9,7 +9,6 @@ import { parseSettingsPatch } from './settingsPatch'
 describe('parseSettingsPatch', () => {
   it('accepts every kind of patch the Settings screen sends', () => {
     const patches = [
-      { modelId: 'gemma-4-e4b' },
       { inputDeviceId: 'abc' },
       { autoCopyOnCleanup: true },
       { runInBackground: false },
@@ -31,6 +30,10 @@ describe('parseSettingsPatch', () => {
 
   it('rejects an unknown key, and hotkey, which only updateHotkey may set', () => {
     expect(() => parseSettingsPatch({ backend: 'mock' })).toThrow(/unknown setting "backend"/)
+    // There is one model and nothing to choose: a patch naming one is a bug in the caller.
+    expect(() => parseSettingsPatch({ modelId: 'gemma-4-e2b' })).toThrow(
+      /unknown setting "modelId"/
+    )
     expect(() => parseSettingsPatch({ __proto__: { x: 1 }, toString: 'x' })).toThrow(/unknown/)
     expect(() => parseSettingsPatch({ hotkey: 'Ctrl+Q' })).toThrow(/updateHotkey/)
   })
@@ -42,8 +45,6 @@ describe('parseSettingsPatch', () => {
       { inputDeviceId: null },
       { customVocabulary: 'word' },
       { customVocabulary: ['ok', 5] },
-      { modelId: 'gpt-5' },
-      { modelId: 7 },
       { pushToTalk: { ...DEFAULT_SETTINGS.pushToTalk, key: 'Escape' } },
       { pushToTalk: { ...DEFAULT_SETTINGS.pushToTalk, enabled: 'on' } }
     ]) {

@@ -40,14 +40,16 @@ function vocabularyHint(vocabulary: string[] | undefined): string {
  * way, nothing upstream can fix either, and under a blanket "change nothing else" the model
  * correctly left "three point six" alone.
  *
+ * Self-corrections ("Mark, no wait, Sarah") are not removed: deciding which version was meant is
+ * a guess about the speaker, and cleanupContract.ts refuses any reply that drops a word said.
+ *
  * Keep the prompt itself instructional: every sentence in it is paid for on every dictation.
  */
 const CLEANUP_SYSTEM_PROMPT = `Clean up dictated text.
 
-Remove disfluency:
-- Filler words (um, uh, erm).
-- False starts and self-corrections: keep only the corrected version.
-- Accidentally repeated words.
+Remove only:
+- Filler sounds (um, uh, erm).
+- Words repeated by accident.
 
 Change nothing else:
 - Keep contractions as spoken.
@@ -59,7 +61,7 @@ Change nothing else:
 
 Write numbers as digits. Spoken "point" is a decimal point ("three point six" -> "3.6"); spoken "dot" separates version numbers ("one dot four dot two" -> "1.4.2"). Never spell a number out as words. Leave a number as a word only where it is not a quantity ("one of them", "no one").
 
-If there is no disfluency, return the input unchanged.
+If there is nothing to remove, return the input unchanged.
 
 Output only the text. No preamble, explanation, quotation marks or markdown.`
 

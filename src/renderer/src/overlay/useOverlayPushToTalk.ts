@@ -16,6 +16,8 @@ const REVEAL_SETTLE_MS = 1500
 
 export interface UseOverlayPushToTalk {
   phase: OverlayPhase
+  /** The microphone is capturing (see OverlayState.live). */
+  live: boolean
   liveText: string
   finalText: string
   diffTokens: DiffToken[]
@@ -70,6 +72,8 @@ export function useOverlayPushToTalk(): UseOverlayPushToTalk {
       if (releasedRef.current) return
       captureLiveAtRef.current = Date.now()
       playReadyTone()
+      // The pill turns red with the tone, so a missed tone still has an honest visual cue.
+      dispatch({ type: 'live' })
     }
     window.api.dictation.pushAudio(sessionId, payload)
   }, [])
@@ -348,6 +352,7 @@ export function useOverlayPushToTalk(): UseOverlayPushToTalk {
 
   return {
     phase: state.phase,
+    live: state.live,
     liveText: state.liveText,
     finalText: state.finalText,
     diffTokens: state.diffTokens,

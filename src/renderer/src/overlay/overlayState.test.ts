@@ -9,6 +9,7 @@ describe('overlayReducer', () => {
   it('start always resets to a fresh recording state', () => {
     const dirty: OverlayState = {
       phase: 'done',
+      live: true,
       liveText: 'stale',
       finalText: 'stale final',
       diffTokens: [{ op: 'equal', before: 'stale', after: 'stale' }],
@@ -21,6 +22,21 @@ describe('overlayReducer', () => {
     }
     const next = overlayReducer(dirty, { type: 'start' })
     expect(next).toEqual({ ...initialOverlayState, phase: 'recording' })
+  })
+
+  it('starts a hold not live, and goes live once while recording', () => {
+    const recording = overlayReducer(initialOverlayState, { type: 'start' })
+    expect(recording.live).toBe(false)
+    const live = overlayReducer(recording, { type: 'live' })
+    expect(live).toEqual({ ...recording, live: true })
+    expect(overlayReducer(live, { type: 'live' })).toBe(live)
+    expect(overlayReducer(overlayReducer(live, { type: 'stop' }), { type: 'start' }).live).toBe(
+      false
+    )
+  })
+
+  it('ignores live outside the recording phase', () => {
+    expect(overlayReducer(initialOverlayState, { type: 'live' })).toBe(initialOverlayState)
   })
 
   it('applies partial transcripts while recording', () => {
