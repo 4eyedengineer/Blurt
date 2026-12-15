@@ -40,7 +40,8 @@
 /* Square, icon-only - narrower than the text buttons so the input keeps the
    width. Sized off the input's own padding so the three controls stay the
    same height as each other. */
-.voice-edit-bar__mic {
+/* Two classes, to outrank `.voice-edit-bar button`'s padding: with it, the 38px button had no room left for its icon. */
+.voice-edit-bar .voice-edit-bar__mic {
   display: flex;
   align-items: center;
   justify-content: center;
